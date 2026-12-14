@@ -16,18 +16,53 @@ Die Implementierung ist vollständig und getestet:
 - FastAPI + WebSocket + Frontend lokal erreichbar
 - echte Frames werden über `/api/frame/{camera_id}.jpg` und `/ws` geliefert
 
-## Voraussetzungen
+## Systemanforderungen
 
-- Python 3.12 (installiert unter
-  `C:\Users\Josh\AppData\Local\Programs\Python\Python312\python.exe`)
-- Windows mit den drei angeschlossenen OV9732-USB-Kameras
-- Abhängigkeiten aus `requirements.txt` (bereits installiert)
+### Für Nutzer (Release / Installer)
 
-Nachinstallation falls nötig:
+- **Betriebssystem:** Windows 10 oder 11 (64-bit). Kamera-Anbindung über
+  DirectShow, Ansagen über Windows-Audio (MCI). Linux wird nicht unterstützt.
+- **Prozessor / Arbeitsspeicher:** moderner Mehrkern-Prozessor (2 Kerne oder
+  mehr), 4 GB RAM (8 GB empfohlen). Keine GPU nötig – die Erkennung läuft
+  mit OpenCV auf der CPU.
+- **Speicherplatz:** `Setup.exe` ≈ 77 MB, installiert ≈ 285 MB (eingebettetes
+  Python inkl. aller Pakete) bzw. Portable-ZIP ≈ 109 MB. Keine
+  Administrator-Rechte nötig – installiert wird nach
+  `%LOCALAPPDATA%\Programs\Vision180` (eigene Datenbank und Logs inklusive,
+  Deinstallation über Windows „Apps“ oder `uninstall.ps1`).
+- **USB:** 3 freie USB-Anschlüsse für die Kameras (MJPG 1280×720@30). Nach
+  Möglichkeit nicht alle Kameras über einen einzelnen unversorgten Hub
+  betreiben (Bandbreite/Spannung); kurze, feste Kabelführung.
+- **Kameras:** 3× OV9732-USB (oder vergleichbare UVC-Kameras mit MJPG
+  1280×720@30), fest montiert rund um die Scheibe (aus Spielersicht:
+  links-mitte, rechts-oben, rechts-unten). Jede Kamera muss die Scheibe
+  sehen. Nach dem Umstellen oder Verdrehen einer Kamera muss neu
+  kalibriert werden. Autodarts und Vision180 können die Kameras nicht
+  gleichzeitig öffnen – Vision180 startet dann automatisch ohne Erkennung.
+- **Scheibe & Licht:** Standard-Steeltip-Scheibe (Ø 451 mm, mit Surround)
+  und eine helle, gleichmäßige Beleuchtung der Scheibe (z. B. LED-Ring),
+  keine direkte Spiegelung in den Kameras. Flackerndes Licht wird von der
+  Software weitgehend herausgerechnet, ruhiges Licht ist trotzdem besser.
+- **Browser:** beliebiger moderner Browser für die Web-Oberfläche
+  (nur `localhost`, keine Cloud, kein CDN).
+- **Audio:** beliebige Windows-Audioausgabe für den Caller (optional,
+  in `config/settings.json` abschaltbar).
+- **Internet:** **nicht erforderlich.** Der gesamte Kernbetrieb läuft
+  offline. Internet wird nur für die optionale Update-Prüfung gegen
+  GitHub genutzt.
+
+### Zum Bauen aus dem Quellcode (Entwickler)
+
+- Python **3.12 (64-bit)** plus die Abhängigkeiten aus `requirements.txt`:
 
 ```powershell
-& "C:\Users\Josh\AppData\Local\Programs\Python\Python312\python.exe" -m pip install -r requirements.txt
+py -3.12 -m pip install -r requirements.txt
+# Beispiel (eigener Pfad): C:\Users\<Name>\AppData\Local\Programs\Python\Python312\python.exe
 ```
+
+- Installer-Paket bauen: `powershell -File installer\build_installer.ps1`
+- Echte `Setup.exe` (optional): Inno Setup installieren, dann
+  `iscc installer\Vision180.iss`
 
 ## Start
 
