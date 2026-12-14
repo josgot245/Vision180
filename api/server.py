@@ -218,7 +218,8 @@ class AppState:
     def emit(self, event: str, payload: Dict[str, Any]) -> None:
         """Thread-sicherer Event-Broadcast (auch aus Kamera-Threads)."""
         try:
-            logger.info("event=%s payload=%s", event, str(payload)[:300])
+            if event != "frame":  # Bilddaten wuerden das Log fluten
+                logger.info("event=%s payload=%s", event, str(payload)[:300])
         except Exception:
             pass
         # Turn beendet (3. Dart, Bust, Game Shot oder manuell): Der Detektor
