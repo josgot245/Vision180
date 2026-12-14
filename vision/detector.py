@@ -816,6 +816,7 @@ class DartDetector:
         self._ref_pending: Optional[Tuple[float, float]] = None
         self._ref_pending_count = 0
         self._last_score_call = 0
+        self._score_track_watermark = 0
         self._prev_last_gray: Dict[str, np.ndarray] = {}
         self._tracking_since = 0
         self._bad_motion_streaks: Dict[str, int] = {}
@@ -1903,15 +1904,32 @@ class DartDetector:
         ):
             best = self._best_cluster(candidates)
             if best is not None and not self._cluster_has_new_pixels(best[1]):
-                # Alter Schaft als Phantom-Cluster: nicht werten, der
-                # Diff-Fallback darf es mit echten neuen Pixeln versuchen.
-                logger.debug(
-                    "normal cluster rejected (no new pixels) label=%s x=%.1f y=%.1f",
-                    best[0].get("label"),
-                    best[0].get("x", 0.0),
-                    best[0].get("y", 0.0),
+                # Frische Spuren (entstanden NACH dem letzten Wurf) sind
+                # echte neue Objekte - z. B. ein Dart, dessen Schaft fast
+                # deckungsgleich ueber dem vorherigen liegt und deshalb
+                # wenig neue Pixel im kleinen Fenster zeigt. Nur alte
+                # Spuren (Schaft-Phantome) werden hier verworfen.
+                fresh_members = sum(
+                    1 for m in best[1] if m[1] > self._score_track_watermark
                 )
-                best = None
+                if fresh_members >= int(self.cfg["min_cameras"]):
+                    logger.debug(
+                        "normal cluster accepted via fresh tracks label=%s x=%.1f y=%.1f fresh=%d",
+                        best[0].get("label"),
+                        best[0].get("x", 0.0),
+                        best[0].get("y", 0.0),
+                        fresh_members,
+                    )
+                else:
+                    # Alter Schaft als Phantom-Cluster: nicht werten, der
+                    # Diff-Fallback darf es mit echten neuen Pixeln versuchen.
+                    logger.debug(
+                        "normal cluster rejected (no new pixels) label=%s x=%.1f y=%.1f",
+                        best[0].get("label"),
+                        best[0].get("x", 0.0),
+                        best[0].get("y", 0.0),
+                    )
+                    best = None
             # ref_best: oben vor dem Gate berechnet (Movement-Pfad wie bei
             # autodarts: Endpunkte der neuen Komponenten sind die echte
             # Spitze in der Ebene und gewinnen bei klar engerer Streuung).
@@ -2035,6 +2053,7 @@ class DartDetector:
                 if accepted:
                     self._scored_points.append((fused["x"], fused["y"]))
                     self._last_score_call = self._state_calls
+                    self._score_track_watermark = self._track_seq
                     self._occupancy_throws += 1
                     if self._occupancy_throws >= int(self.cfg["max_darts_per_turn"]):
                         # Durchgang komplett: erst nach dem Entnehmen aller

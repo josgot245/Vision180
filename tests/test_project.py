@@ -334,6 +334,62 @@ class TestDetectionPipeline(unittest.TestCase):
         self.assertEqual(len(darts), 2, f"Wiederholungs-Dart fehlt: {darts}")
         self.assertEqual(detector._occupancy_throws, 2)
 
+    def test_fresh_track_cluster_bypasses_new_pixel_check(self):
+        """Neuer Dart zaehlt trotz leerem Neu-Pixel-Fenster (Schaft deckungsgleich).
+
+        Live-Fall: S9-Spitze gefunden, aber vom Neu-Pixel-Fenster verworfen,
+        weil der Schaft fast deckungsgleich ueber dem vorherigen Dart lag.
+        Frische Spuren (nach dem letzten Wurf entstanden) sind echte Objekte
+        und umgehen die Pruefung; alte Spuren bleiben streng geprueft
+        (siehe test_shaft_phantom_cluster_is_rejected).
+        """
+        import cv2
+
+        from vision.detector import Track
+
+        cfg = DetectorConfig.from_file(os.path.join(ROOT, "config", "vision.json"))
+        cfg.values.update({
+            "stable_frames": 3,
+            "cooldown_frames": 0,
+            "confirm_max_motion": 100.0,
+            "removal_threshold": 100.0,
+        })
+        darts: list = []
+        detector = DartDetector(cfg, repository=None, on_dart=darts.append)
+        H = np.asarray([[1.0, 0.0, -640.0], [0.0, -1.0, 463.0], [0.0, 0.0, 1.0]])
+        cameras = ("cam_top", "cam_left", "cam_right")
+        for camera_id in cameras:
+            detector.calibrations[camera_id] = CameraCalibration(camera_id, H.copy())
+            detector._motion_levels[camera_id] = 0.0
+
+        # Referenz = aktuelles Bild (Dart 1 bei (0,103) gewertet, Dart 2 bei
+        # (24,103) schon im Bild): Neu-Pixel-Fenster um Dart 2 ist leer,
+        # weil sein Schaft deckungsgleich ueber Dart 1 liegt.
+        frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        cv2.rectangle(frame, (636, 340), (644, 380), (20, 20, 20), -1)
+        cv2.rectangle(frame, (660, 340), (668, 380), (20, 20, 20), -1)
+
+        detector._reference_gray = {cam: frame.copy() for cam in cameras}
+        detector._last_gray = {cam: frame for cam in cameras}
+        detector._scored_points = [(0.0, 103.0)]
+        detector._occupancy_throws = 1
+        detector._score_track_watermark = 10
+        detector.state = "STUCK"
+        detector._stable_streak = 10
+        detector._state_calls = 13
+        # Frische Spuren des zweiten Darts (UID > Watermark), Board (24, 103).
+        detector._confirmed = {
+            cam: [Track(uid=50 + i, u=664.0, v=360.0, age=10)]
+            for i, cam in enumerate(cameras)
+        }
+
+        for _ in range(3):
+            detector._state_step()
+
+        self.assertEqual(len(darts), 1, f"frischer Dart wurde nicht gewertet: {darts}")
+        self.assertEqual(darts[0]["label"], "T1")  # (24, 103) = Segment 1, Triple-Ring
+        self.assertAlmostEqual(darts[0]["x"], 24.0, places=1)
+
     def test_surround_miss_scores_via_candidates(self):
         """Spitze im Surround (r=188) zaehlt als Miss ueber den Normalpfad."""
         import cv2
@@ -1090,6 +1146,7 @@ class TestDetectionPipeline(unittest.TestCase):
         detector.state = "STUCK"
         detector._stable_streak = 10
         detector._state_calls = 14
+        detector._score_track_watermark = 99  # Schaft-Spur ist alt (vor dem Wurf)
         # Phantom: Schaft-Punkt (Board (0,143)) in allen Kameras.
         detector._confirmed = {
             cam: [Track(uid=10 + i, u=640.0, v=320.0, age=10)]
