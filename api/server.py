@@ -17,12 +17,14 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import math
 import os
 import shutil
 import subprocess
 import threading
 import time
+from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, List, Optional, Set
 
 import cv2
@@ -40,6 +42,8 @@ from game.engine import GameEngine
 from vision.detector import DetectorConfig, DartDetector
 
 APP_VERSION = "1.0.0"
+
+logger = logging.getLogger("vision180.server")
 
 
 # --------------------------------------------------------------------------- #
@@ -116,6 +120,7 @@ class AppState:
     def __init__(self, settings: Dict[str, Any], root_dir: str) -> None:
         self.settings = settings
         self.root_dir = root_dir
+        self._setup_logging()
         self.settings_path = os.path.join(root_dir, "config", "settings.json")
 
         self.repo = DartsRepository(settings.get("db_path", "darts_local.db"))
@@ -153,6 +158,32 @@ class AppState:
         if bool(settings.get("game", {}).get("restore_last_match", True)):
             self.restore_last_match()
 
+    def _setup_logging(self) -> None:
+        """Datei-Log nach logs/vision180.log (rotierend, 2 MB x 3)."""
+        try:
+            log_dir = os.path.join(self.root_dir, "logs")
+            os.makedirs(log_dir, exist_ok=True)
+            handler = RotatingFileHandler(
+                os.path.join(log_dir, "vision180.log"),
+                maxBytes=2_000_000,
+                backupCount=3,
+                encoding="utf-8",
+            )
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+            )
+            root = logging.getLogger("vision180")
+            root.setLevel(logging.DEBUG)
+            if not any(
+                isinstance(h, RotatingFileHandler)
+                and getattr(h, "baseFilename", "") == handler.baseFilename
+                for h in root.handlers
+            ):
+                root.addHandler(handler)
+            root.propagate = False
+        except Exception as exc:  # Log darf den Start nie verhindern
+            print(f"[WARN] Logging nicht eingerichtet: {exc}")
+
     # -- Events ------------------------------------------------------------ #
 
     def restore_last_match(self, match_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -186,6 +217,10 @@ class AppState:
 
     def emit(self, event: str, payload: Dict[str, Any]) -> None:
         """Thread-sicherer Event-Broadcast (auch aus Kamera-Threads)."""
+        try:
+            logger.info("event=%s payload=%s", event, str(payload)[:300])
+        except Exception:
+            pass
         # Turn beendet (3. Dart, Bust, Game Shot oder manuell): Der Detektor
         # wartet auf das Entnehmen aller Darts und wertet bis dahin nichts
         # mehr - auch keine Phantom-Treffer beim Herausziehen.

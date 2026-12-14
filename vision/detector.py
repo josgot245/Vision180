@@ -35,6 +35,7 @@ Autor: lokales Dart-Scoring-Projekt
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
@@ -45,6 +46,8 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger("vision180.detector")
 
 
 # --------------------------------------------------------------------------- #
@@ -184,11 +187,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # deutlich mehr als fünf Einträge fassen.
     "max_candidates": 32,
     # Fallback gegen neu erworbene Spuren: liegt eine frische Spur praktisch
-    # auf einem bereits gewerteten Dart, wird sie ignoriert. 12 mm, weil eine
-    # neu erworbene Spitze desselben Darts um bis zu ~10 mm wandern kann.
-    "scored_dup_radius_mm": 12.0,
+    # auf einem bereits gewerteten Dart, wird sie ignoriert. 8 mm: enge
+    # Gruppen (zwei Spitzen ~10 mm auseinander) muessen getrennt zaehlen;
+    # die Wanderung derselben Spitze fangen used-UIDs + Neu-Pixel-Pruefung ab.
+    "scored_dup_radius_mm": 8.0,
     # Groesserer Radius nur fuer den Referenz-Diff-Fallback: Die innersten
     # neuen Pixel liegen je Kamera ungenauer als echte Spitzen-Tracks.
+    # Wiederholungs-Dart auf Stelle eines gewerteten Darts (Gruppierung):
+    # erst nach so vielen Frames seit dem letzten Wurf zaehlen (Wackel-Schutz).
+    "repeat_dart_min_frames": 30,
     "reference_fusion_radius_mm": 38.0,
     "baseline_warmup": 15,      # Frames nach dem Öffnen verwerfen
     "baseline_frames": 30,
@@ -808,6 +815,8 @@ class DartDetector:
         self._hand_clear_streak = 0
         self._ref_pending: Optional[Tuple[float, float]] = None
         self._ref_pending_count = 0
+        self._last_score_call = 0
+        self._prev_last_gray: Dict[str, np.ndarray] = {}
         self._tracking_since = 0
         self._bad_motion_streaks: Dict[str, int] = {}
 
@@ -1587,6 +1596,7 @@ class DartDetector:
         self,
         points: Sequence[Tuple[str, int, float, float, float]],
         radius_mm: Optional[float] = None,
+        allow_duplicate: bool = False,
     ) -> Optional[Tuple[Dict[str, Any], List[Tuple[str, int, float, float, float]]]]:
         """
         Findet den besten kameruebergreifenden Cluster in Board-Koordinaten.
@@ -1621,7 +1631,7 @@ class DartDetector:
             members = [point for _distance, point in reps.values()]
             cx = float(np.mean([m[2] for m in members]))
             cy = float(np.mean([m[3] for m in members]))
-            if self._is_scored_duplicate(cx, cy):
+            if not allow_duplicate and self._is_scored_duplicate(cx, cy):
                 continue
             spread = max(math.hypot(m[2] - cx, m[3] - cy) for m in members)
             key = (len(members), -spread)
@@ -1726,7 +1736,7 @@ class DartDetector:
                 continue
             for track in tracks:
                 x, y = calibration.pixel_to_board(track.u, track.v)
-                if math.hypot(x, y) > DOUBLE_OUTER_R + 10.0:
+                if math.hypot(x, y) > DOUBLE_OUTER_R + 45.0:
                     continue
                 total_points += 1
                 # Spuren, die zu einem bereits gewerteten Dart gehören,
@@ -1807,6 +1817,7 @@ class DartDetector:
             self._tracks.clear()
             self._confirmed.clear()
             self._stable_streak = 0
+            logger.info("tracking timeout -> idle (tracks cleared)")
             self._emit("detector_idle", {"reason": "tracking_timeout"})
 
         # Baseline-Sanitaet: zeigt eine Kamera anhaltend hohe Motion bei
@@ -1817,6 +1828,7 @@ class DartDetector:
             self._occupancy_throws == 0
             and not self._awaiting_takeout
             and not self._scored_points
+            and not hand_present
         ):
             bad_limit = float(self.cfg.get("baseline_bad_motion", 6.0))
             bad_frames = int(self.cfg.get("baseline_bad_motion_frames", 300))
@@ -1826,7 +1838,16 @@ class DartDetector:
                         self._bad_motion_streaks.get(cid, 0) + 1
                     )
                     if self._bad_motion_streaks[cid] >= bad_frames:
-                        self._relearn_camera_baseline(cid)
+                        # Nie neu lernen, wenn clusterbare Darts im Board
+                        # stecken: Die Baseline wuerde sie "einbrennen" und
+                        # die Kamera waere danach blind fuer sie.
+                        if (
+                            self._stable_streak < 50
+                            and self._best_cluster(candidates) is None
+                        ):
+                            self._relearn_camera_baseline(cid)
+                        else:
+                            self._bad_motion_streaks[cid] = 0
                 else:
                     self._bad_motion_streaks[cid] = 0
 
@@ -1834,6 +1855,32 @@ class DartDetector:
         # STUCK, denn ein Durchgang besteht aus drei Darts, die stecken
         # bleiben; nur der jeweils neue Dart wird gewertet.
         current_motion = max(self._motion_levels.values()) if self._motion_levels else 0.0
+        # Referenz-Fallback vorab auswerten (alle 3 Schritte): Er muss auch
+        # laufen, wenn die normale Kandidaten-Streak leer ist - z. B. wenn
+        # die verschmolzene Spur eines gruppierten Darts als benutzt gilt
+        # oder die Spitze jenseits des Kandidaten-Radius liegt (Miss).
+        # Die Doppel-Bestaetigung unten schuetzt vor Phantom-Endpunkten.
+        ref_best = None
+        ref_ready = False
+        if (
+            self.state in ("TRACKING", "STUCK")
+            and not self._awaiting_takeout
+            and self._occupancy_throws < int(self.cfg["max_darts_per_turn"])
+            and self._cooldown == 0
+            and self._state_calls % 3 == 0
+        ):
+            reference_points = self._reference_tip_points(exclude_scored=False)
+            if len({pt[0] for pt in reference_points}) >= int(
+                self.cfg["min_cameras"]
+            ):
+                ref_best = self._best_cluster(
+                    reference_points,
+                    radius_mm=float(
+                        self.cfg.get("reference_fusion_radius_mm", 38.0)
+                    ),
+                    allow_duplicate=True,
+                )
+                ref_ready = ref_best is not None
         if (
             self.state in ("TRACKING", "STUCK")
             and not self._awaiting_takeout
@@ -1843,7 +1890,10 @@ class DartDetector:
             # laufen, wenn die normalen Kandidaten nur aus einer Kamera
             # kommen (sonst bleibt ein Dart ungezahlt, dessen Spitze nur
             # dort als eigener Blob sichtbar ist).
-            and self._stable_streak >= int(self.cfg["stable_frames"])
+            and (
+                self._stable_streak >= int(self.cfg["stable_frames"])
+                or ref_ready
+            )
             and self._cooldown == 0
             and current_motion <= float(self.cfg["confirm_max_motion"])
             # Hand/Arm im Bild blockiert die Wertung (kein Phantom-Wurf);
@@ -1855,29 +1905,43 @@ class DartDetector:
             if best is not None and not self._cluster_has_new_pixels(best[1]):
                 # Alter Schaft als Phantom-Cluster: nicht werten, der
                 # Diff-Fallback darf es mit echten neuen Pixeln versuchen.
+                logger.debug(
+                    "normal cluster rejected (no new pixels) label=%s x=%.1f y=%.1f",
+                    best[0].get("label"),
+                    best[0].get("x", 0.0),
+                    best[0].get("y", 0.0),
+                )
                 best = None
-            ref_best = None
-            if self._state_calls % 3 == 0:
-                # Movement-Pfad wie bei autodarts: Endpunkte der neuen
-                # Dart-Komponenten sind die echte Spitze (in der Ebene).
-                # Sie gewinnen gegen den normalen Cluster, wenn sie klar
-                # enger streuen (der Blob-Schwerpunkt kann durch einen
-                # verschmolzenen Barrel weggezogen sein).
-                reference_points = self._reference_tip_points()
-                if len({pt[0] for pt in reference_points}) >= int(
-                    self.cfg["min_cameras"]
-                ):
-                    ref_best = self._best_cluster(
-                        reference_points,
-                        radius_mm=float(
-                            self.cfg.get("reference_fusion_radius_mm", 38.0)
-                        ),
-                    )
+            # ref_best: oben vor dem Gate berechnet (Movement-Pfad wie bei
+            # autodarts: Endpunkte der neuen Komponenten sind die echte
+            # Spitze in der Ebene und gewinnen bei klar engerer Streuung).
+            # Wiederholungs-Dart auf (fast) derselben Stelle wie ein
+            # gewerteter Dart (enge Gruppierung): Der Referenz-Cluster darf
+            # den Punkt treffen, wird dann aber erst nach Zeitabstand +
+            # starken neuen Pixeln gezaehlt (Gate unten). Punkte auf
+            # zurueckgenommenen (suppressed) Darts bleiben immer gesperrt.
+            ref_near_scored = False
+            ref_near_suppressed = False
+            if ref_best is not None:
+                dup_radius = float(self.cfg["scored_dup_radius_mm"])
+                rcx, rcy = float(ref_best[0]["x"]), float(ref_best[0]["y"])
+                # Wiederholungs-Zone: 45 mm um gewertete Punkte. Endpunkte
+                # eines neuen Darts auf derselben Stelle (oder Loch/Wackeln
+                # des alten) landen typischerweise in diesem Bereich.
+                ref_near_scored = any(
+                    math.hypot(rcx - sx, rcy - sy) <= 45.0
+                    for sx, sy in self._scored_points
+                )
+                ref_near_suppressed = any(
+                    math.hypot(rcx - sx, rcy - sy) <= dup_radius
+                    for sx, sy in self._suppressed_points
+                )
             via_ref_only = False
-            if ref_best is not None and (
+            if ref_best is not None and not ref_near_suppressed and (
                 best is None
                 or (
-                    self._cluster_spread(ref_best) < self._cluster_spread(best) - 1.0
+                    not ref_near_scored
+                    and self._cluster_spread(ref_best) < self._cluster_spread(best) - 1.0
                     and math.hypot(
                         ref_best[0]["x"] - best[0]["x"],
                         ref_best[0]["y"] - best[0]["y"],
@@ -1894,6 +1958,42 @@ class DartDetector:
             ):
                 # Kurz warten, bis der Movement-Check mitentscheiden kann.
                 best = None
+            if best is not None and via_ref_only:
+                # Loch-Pixel (Dart gerade entfernt) und wandernde Pixel
+                # (Wackeln/Finger) duerfen keinen Referenz-Treffer ausloesen:
+                # Der Treffer muss sich von der leeren Baseline unterscheiden
+                # (Dart ist physisch da) und zeitlich still sein.
+                if not self._cluster_differs_from_baseline(
+                    best[1]
+                ) or not self._cluster_is_still(best[1]):
+                    logger.debug(
+                        "ref cluster blocked (baseline/still) label=%s x=%.1f y=%.1f",
+                        best[0].get("label"),
+                        best[0].get("x", 0.0),
+                        best[0].get("y", 0.0),
+                    )
+                    self._ref_pending = None
+                    self._ref_pending_count = 0
+                    best = None
+            if best is not None and via_ref_only and ref_near_scored:
+                # Dart auf derselben Stelle wie ein gewerteter: nur zaehlen,
+                # wenn seit dem letzten Wurf genug Zeit vergangen ist (kein
+                # Federn/Wackeln des alten Darts) und der neue Dart deutliche
+                # neue Pixel im Umkreis des Treffers hat.
+                repeat_ready = (
+                    self._state_calls - self._last_score_call
+                    >= int(self.cfg.get("repeat_dart_min_frames", 30))
+                    and self._cluster_has_new_pixels(best[1], radius=42, fraction=0.02)
+                )
+                if not repeat_ready:
+                    logger.debug(
+                        "repeat dart blocked label=%s x=%.1f y=%.1f calls_since=%d",
+                        best[0].get("label"),
+                        best[0].get("x", 0.0),
+                        best[0].get("y", 0.0),
+                        self._state_calls - self._last_score_call,
+                    )
+                    best = None
             if best is not None and via_ref_only:
                 # Reiner Referenz-Treffer (ohne bestaetigte Spur) muss sich
                 # zweimal hintereinander am selben Punkt zeigen - eine
@@ -1934,6 +2034,7 @@ class DartDetector:
                         accepted = False
                 if accepted:
                     self._scored_points.append((fused["x"], fused["y"]))
+                    self._last_score_call = self._state_calls
                     self._occupancy_throws += 1
                     if self._occupancy_throws >= int(self.cfg["max_darts_per_turn"]):
                         # Durchgang komplett: erst nach dem Entnehmen aller
@@ -1942,6 +2043,14 @@ class DartDetector:
                     self._mark_used(fused, members, candidates)
                     self._update_reference_after_score(fused, members, candidates)
                     fused["awaiting_takeout"] = self._awaiting_takeout
+                    logger.info(
+                        "dart scored label=%s x=%.1f y=%.1f votes=%s occ=%d",
+                        fused.get("label"),
+                        fused["x"],
+                        fused["y"],
+                        fused.get("votes"),
+                        self._occupancy_throws,
+                    )
                     self._emit("dart_stuck", fused)
 
         # Herausziehen der Darts -> Reset für den nächsten Durchgang.
@@ -1964,22 +2073,28 @@ class DartDetector:
             # Das loest, wenn eine leicht verschobene Baseline Rest-Blobs
             # am Ring erzeugt und das Board nie voellig "leer" meldet.
             tips_gone = False
+            # Naehe zu gewerteten Darts ueber alle lebenden Spuren pruefen,
+            # nicht nur bestaetigte: Eine kurz wackelnde (Jitter-)Spur eines
+            # steckenden Darts darf den Takeout-Reset nicht ausloesen -
+            # sonst vergisst der Detektor gewertete Darts mitten im Zug.
             near_scored = False
-            if self._scored_points and self._confirmed:
-                near_scored = False
-                for cid, tracks in self._confirmed.items():
-                    calib = self.calibrations.get(cid)
-                    if calib is None:
-                        continue
-                    for track in tracks:
-                        bx, by = calib.pixel_to_board(track.u, track.v)
-                        if math.hypot(bx, by) > DOUBLE_OUTER_R + 10.0:
+            if self._scored_points:
+                for source in (self._tracks, self._confirmed):
+                    for cid, tracks in source.items():
+                        calib = self.calibrations.get(cid)
+                        if calib is None:
                             continue
-                        if any(
-                            math.hypot(bx - sx, by - sy) <= 25.0
-                            for sx, sy in self._scored_points
-                        ):
-                            near_scored = True
+                        for track in tracks:
+                            bx, by = calib.pixel_to_board(track.u, track.v)
+                            if math.hypot(bx, by) > DOUBLE_OUTER_R + 45.0:
+                                continue
+                            if any(
+                                math.hypot(bx - sx, by - sy) <= 25.0
+                                for sx, sy in self._scored_points
+                            ):
+                                near_scored = True
+                                break
+                        if near_scored:
                             break
                     if near_scored:
                         break
@@ -1997,10 +2112,14 @@ class DartDetector:
             # Board die Sperre. Bewegung allein darf sie nicht aufheben,
             # sonst werten noch steckende Darts oder die Hand beim
             # Herausziehen einen Phantom-Dart.
-            should_reset = dart_gone or tips_gone or (
-                not self._awaiting_takeout
-                and self._removal_streak >= int(self.cfg["removal_frames"])
-            )
+            should_reset = (
+                dart_gone
+                or tips_gone
+                or (
+                    not self._awaiting_takeout
+                    and self._removal_streak >= int(self.cfg["removal_frames"])
+                )
+            ) and not near_scored
             if should_reset:
                 was_stuck = self.state == "STUCK"
                 was_hand_takeout = self._hand_takeout
@@ -2025,6 +2144,12 @@ class DartDetector:
                             "motion": round(motion, 2),
                         },
                     )
+                logger.info(
+                    "takeout reset dart_gone=%s tips_gone=%s hand=%s",
+                    dart_gone,
+                    tips_gone,
+                    was_hand_takeout,
+                )
                 self.reset_state_only()
                 if was_hand_takeout:
                     # Board ist leer: offene Darts der Aufnahme gelten als
@@ -2068,7 +2193,13 @@ class DartDetector:
                         self._hand_clear_streak = 0
                         self._emit("hand_takeout_cancelled", {})
 
-    def _reference_tip_points(self) -> List[Tuple[str, int, float, float, float]]:
+        # Voraus-Bild fuer die Stillstands-Pruefung des Referenz-Pfads
+        # merken (flache Referenz: die Arrays werden nicht mutiert).
+        self._prev_last_gray = dict(self._last_gray)
+
+    def _reference_tip_points(
+        self, exclude_scored: bool = True
+    ) -> List[Tuple[str, int, float, float, float]]:
         """Endpunkte der seit dem letzten Wurf neuen Pixel je Kamera.
 
         Vergleicht das aktuelle Graubild mit der Referenz vom Zeitpunkt des
@@ -2118,12 +2249,15 @@ class DartDetector:
                 board = cv2.perspectiveTransform(pixels, calib.H).reshape(-1, 2)
                 # Punkte auf bereits gewerteten Darts ausblenden (eng
                 # gruppierte Darts bleiben ueber ihre anderen Pixel erhalten).
+                # Fuer Wiederholungs-Darts (exclude_scored=False) bleiben sie
+                # drin: Die Diff-Pixel stammen dann vom neuen Dart selbst.
                 allowed = np.ones(len(board), dtype=bool)
-                dup_limit = float(self.cfg["scored_dup_radius_mm"])
-                for sx, sy in self._scored_points:
-                    allowed &= (
-                        np.hypot(board[:, 0] - sx, board[:, 1] - sy) > dup_limit
-                    )
+                if exclude_scored:
+                    dup_limit = float(self.cfg["scored_dup_radius_mm"])
+                    for sx, sy in self._scored_points:
+                        allowed &= (
+                            np.hypot(board[:, 0] - sx, board[:, 1] - sy) > dup_limit
+                        )
                 if not np.any(allowed):
                     continue
                 pts = board[allowed]
@@ -2156,8 +2290,99 @@ class DartDetector:
             default=0.0,
         )
 
+    def _cluster_differs_from_baseline(
+        self,
+        members: List[Tuple[str, int, float, float, float]],
+        radius: int = 42,
+        fraction: float = 0.02,
+    ) -> bool:
+        """Trefferfenster muss sich von der leeren Baseline unterscheiden.
+
+        Beim Herausziehen entsteht im Referenz-Diff ein "Loch" (Dart weg,
+        Baseline sichtbar) - das darf keinen neuen Wurf ausloesen. Echte
+        neue Darts unterscheiden sich an der Trefferstelle von der Baseline.
+        Ohne Baseline (manuelle Tests) nicht blockieren.
+        """
+        passed = 0
+        checked = 0
+        threshold = int(self.cfg["motion_threshold"])
+        for camera_id, _uid, x, y, _conf in members:
+            calib = self.calibrations.get(camera_id)
+            base = self._baselines.get(camera_id)
+            current = self._last_gray.get(camera_id)
+            if calib is None or base is None or current is None:
+                continue
+            ox, oy = self._roi_origin.get(camera_id, (0, 0))
+            if base.shape[:2] != current.shape[:2]:
+                h, w = current.shape[:2]
+                if base.shape[0] < oy + h or base.shape[1] < ox + w:
+                    continue
+                base = base[oy : oy + h, ox : ox + w]
+            checked += 1
+            u, v = calib.board_to_pixel(x, y)
+            u, v = u - ox, v - oy
+            x0 = max(0, int(u) - radius)
+            x1 = min(current.shape[1], int(u) + radius + 1)
+            y0 = max(0, int(v) - radius)
+            y1 = min(current.shape[0], int(v) + radius + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            diff = cv2.absdiff(current[y0:y1, x0:x1], base[y0:y1, x0:x1])
+            if diff.ndim == 3:
+                diff = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+            if float(np.mean(diff > threshold)) > fraction:
+                passed += 1
+        if checked == 0:
+            return True
+        return passed >= int(self.cfg["min_cameras"])
+
+    def _cluster_is_still(
+        self,
+        members: List[Tuple[str, int, float, float, float]],
+        radius: int = 42,
+        fraction: float = 0.02,
+    ) -> bool:
+        """Fenster um den Treffer muss zwischen zwei Schritten still sein.
+
+        Wackelnde alte Darts / Finger erzeugen wandernde Diff-Pixel; ein
+        steckender Dart ist zwischen aufeinanderfolgenden Schritten stabil.
+        Ohne vorheriges Bild (manuelle Tests) nicht blockieren.
+        """
+        passed = 0
+        checked = 0
+        threshold = int(self.cfg["motion_threshold"])
+        for camera_id, _uid, x, y, _conf in members:
+            calib = self.calibrations.get(camera_id)
+            current = self._last_gray.get(camera_id)
+            prev = self._prev_last_gray.get(camera_id)
+            if calib is None or current is None or prev is None:
+                continue
+            if prev.shape != current.shape:
+                continue
+            checked += 1
+            ox, oy = self._roi_origin.get(camera_id, (0, 0))
+            u, v = calib.board_to_pixel(x, y)
+            u, v = u - ox, v - oy
+            x0 = max(0, int(u) - radius)
+            x1 = min(current.shape[1], int(u) + radius + 1)
+            y0 = max(0, int(v) - radius)
+            y1 = min(current.shape[0], int(v) + radius + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            diff = cv2.absdiff(current[y0:y1, x0:x1], prev[y0:y1, x0:x1])
+            if diff.ndim == 3:
+                diff = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+            if float(np.mean(diff > threshold)) <= fraction:
+                passed += 1
+        if checked == 0:
+            return True
+        return passed >= int(self.cfg["min_cameras"])
+
     def _cluster_has_new_pixels(
-        self, members: List[Tuple[str, int, float, float, float]]
+        self,
+        members: List[Tuple[str, int, float, float, float]],
+        radius: int = 14,
+        fraction: float = 0.15,
     ) -> bool:
         """Prueft, ob die Clusterpunkte neue Pixel gegen die Referenz zeigen.
 
@@ -2180,7 +2405,6 @@ class DartDetector:
             u, v = calib.board_to_pixel(x, y)
             ox, oy = self._roi_origin.get(camera_id, (0, 0))
             u, v = u - ox, v - oy
-            radius = 14
             x0 = max(0, int(u) - radius)
             x1 = min(current.shape[1], int(u) + radius + 1)
             y0 = max(0, int(v) - radius)
@@ -2192,7 +2416,7 @@ class DartDetector:
             )
             if diff.ndim == 3:
                 diff = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
-            if float(np.mean(diff > threshold)) > 0.15:
+            if float(np.mean(diff > threshold)) > fraction:
                 passed += 1
         if checked == 0:
             return True
@@ -2342,6 +2566,7 @@ class DartDetector:
         self._tracks.pop(camera_id, None)
         self._confirmed.pop(camera_id, None)
         self._bad_motion_streaks[camera_id] = 0
+        logger.info("baseline relearn %s", camera_id)
         self._emit("baseline_relearned", {"camera_id": camera_id})
 
     def reset_state_only(self) -> None:

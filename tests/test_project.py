@@ -284,6 +284,93 @@ class TestDetectionPipeline(unittest.TestCase):
             self._feed_steps(detector, frame, 1)
         self.assertEqual(len(darts), 0)
 
+    def test_close_darts_both_scored(self):
+        """Zweiter Dart 11 mm daneben zaehlt auch (Gruppierung, sequenziell).
+
+        Die beiden Spitzen verschmelzen zu einer Komponente - der zweite
+        Dart muss ueber den Referenz-Pfad (neue Pixel) gezaehlt werden.
+        """
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        frame1 = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        cv2.rectangle(frame1, (636, 340), (644, 380), (20, 20, 20), -1)  # x=0
+        self._feed_steps(detector, frame1, 12)
+        self.assertEqual(len(darts), 1, f"erster Dart fehlt: {darts}")
+
+        frame2 = frame1.copy()
+        cv2.rectangle(frame2, (647, 340), (655, 380), (20, 20, 20), -1)  # x=11
+        self._feed_steps(detector, frame2, 48)
+        self.assertEqual(len(darts), 2, f"zweiter enger Dart fehlt: {darts}")
+        self.assertEqual(detector._occupancy_throws, 2)
+
+    def test_repeat_dart_same_spot_counts_again(self):
+        """Zweiter Dart auf derselben Stelle zaehlt nach Zeitabstand erneut.
+
+        Profi-Gruppierung: gleiche Spitze, Schaft zeigt in andere Richtung.
+        Der normale Pfad sieht ihn als Duplikat (Spur benutzt) - der
+        Referenz-Pfad (neue Pixel des Schafts) muss ihn als zweiten Dart
+        zaehlen, solange er nicht sofort nach dem ersten Wurf auftritt.
+        """
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        frame1 = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        cv2.rectangle(frame1, (636, 340), (644, 380), (20, 20, 20), -1)
+        self._feed_steps(detector, frame1, 12)
+        self.assertEqual(len(darts), 1, f"erster Dart fehlt: {darts}")
+        self.assertEqual(detector._occupancy_throws, 1)
+
+        # Warten wie zwischen zwei Wuerfen: keine Phantom-Wiederholung.
+        self._feed_steps(detector, frame1, 30)
+        self.assertEqual(len(darts), 1)
+
+        # Zweiter Dart: gleiche Spitze, Schaft horizontal weg.
+        frame2 = frame1.copy()
+        cv2.rectangle(frame2, (640, 356), (690, 364), (20, 20, 20), -1)
+        self._feed_steps(detector, frame2, 16)
+        self.assertEqual(len(darts), 2, f"Wiederholungs-Dart fehlt: {darts}")
+        self.assertEqual(detector._occupancy_throws, 2)
+
+    def test_surround_miss_scores_via_candidates(self):
+        """Spitze im Surround (r=188) zaehlt als Miss ueber den Normalpfad."""
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        cv2.rectangle(frame, (632, 255), (648, 295), (20, 20, 20), -1)  # (0, 188)
+        self._feed_steps(detector, frame, 16)
+        self.assertEqual(len(darts), 1, f"Surround-Miss fehlt: {darts}")
+        self.assertEqual(darts[0]["label"], "MISS")
+        self.assertEqual(darts[0]["segment"], 0)
+
+    def test_jittery_stuck_dart_keeps_scoring_state(self):
+        """Wackelnde Zentroiden duerfen den Takeout-Reset nicht ausloesen."""
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        self._feed_steps(detector, self._dart_frame(), 12)
+        self.assertEqual(len(darts), 1)
+        self.assertEqual(detector._occupancy_throws, 1)
+
+        for i in range(16):
+            dx = 8 if i % 2 else -8
+            frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+            cv2.rectangle(frame, (630 + dx, 340), (650 + dx, 380), (20, 20, 20), -1)
+            self._feed_steps(detector, frame, 1)
+        self.assertEqual(detector._occupancy_throws, 1)
+        self.assertTrue(detector._scored_points)
+        self.assertEqual(len(darts), 1)
+
+        # Ruhig: Spur bestaetigt wieder, aber kein Duplikat-Wurf.
+        self._feed_steps(detector, self._dart_frame(), 12)
+        self.assertEqual(len(darts), 1)
+        self.assertEqual(detector._occupancy_throws, 1)
+
     def test_tracking_timeout_returns_to_idle(self):
         """Haengt TRACKING zu lange (nie stabil), zurueck auf IDLE + Spuren weg."""
         from vision.detector import Track
@@ -778,6 +865,7 @@ class TestDetectionPipeline(unittest.TestCase):
         detector.state = "STUCK"
         detector._stable_streak = 10
         detector._state_calls = 14  # naechster Schritt loest den Fallback aus
+        detector._last_score_call = -1000  # letzter Wurf lange her (Repeat-Gate)
         # Normale Kandidaten: je Kamera ein anderer Punkt -> kein Cluster.
         detector._confirmed = {
             "cam_top": [Track(uid=10, u=640.0, v=335.0, age=10)],
@@ -831,6 +919,7 @@ class TestDetectionPipeline(unittest.TestCase):
         detector.state = "STUCK"
         detector._stable_streak = 10
         detector._state_calls = 14
+        detector._last_score_call = -1000  # letzter Wurf lange her (Repeat-Gate)
         # Normale Kandidaten nur aus cam_right - kein normaler Cluster.
         detector._confirmed = {
             "cam_top": [],

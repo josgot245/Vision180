@@ -10,6 +10,7 @@ __pycache__/
 venv/
 
 # Laufzeitdaten
+logs/
 darts_local.db
 darts_local.db-shm
 darts_local.db-wal
