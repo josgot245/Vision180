@@ -406,6 +406,32 @@ class GameEngine:
         self.repo.delete_throw(throws[-1].id)
         return self._rebuild(emit=True, finalize=False)
 
+    def record_remaining_misses(self) -> Dict[str, Any]:
+        """Offene Darts der laufenden Aufnahme als Miss werten und beenden.
+
+        Wird aufgerufen, wenn der Spieler die Darts per Hand entnimmt,
+        bevor alle drei Darts geworfen wurden (Hand-Takeout des Detektors,
+        Board danach leer). Ohne begonnenen Zug passiert nichts - eine
+        Beruehrung vor dem ersten Dart beendet keine Aufnahme.
+        """
+        if self.match_id is None or self.mode is None:
+            return self.state()
+        filled = 0
+        while (
+            self.dart_no <= 3
+            and not self.mode.finished
+            and self._turn_throw_ids
+            and filled < 3
+        ):
+            self._process_throw(
+                ThrowData(0, 0, source=ThrowSource.MANUAL.value),
+                persist=True,
+                emit=True,
+                finalize=True,
+            )
+            filled += 1
+        return self.state()
+
     def next_turn(self) -> Dict[str, Any]:
         """Manuell die laufende Aufnahme beenden (z. B. nach UI-Korrektur)."""
         if self.mode is None:

@@ -166,6 +166,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "max_blob_width": 90,
     "max_blob_height": 180,
     "track_match_radius_px": 28.0,
+    # Hand-Erkennung: bedeckt die Diff-Maske einen grossen Teil des Bildes,
+    # ist eine Hand/ein Arm am Board (kein Dart). Loest Hand-Takeout aus und
+    # blockiert Fehlwertungen, solange die Hand da ist.
+    "hand_mask_fraction": 0.03,
+    "hand_at_board_frames": 8,
+    # Eine bestaetigte Spur darf ueber das Stabilitaetsfenster nur wenig
+    # wandern - ein langsam kriechender Finger/Handblob ist kein Dart.
+    "track_max_jitter_px": 5.0,
     # Mehrere Darts stecken gleichzeitig im Board. Jeder Dart erzeugt mehrere
     # Blobs (Spitze, Barrel, Schaft, Flight), deshalb muss die Kandidatenliste
     # deutlich mehr als fünf Einträge fassen.
@@ -707,6 +715,8 @@ class Track:
     age: int = 1
     misses: int = 0
     uid: int = 0
+    hist_u: List[float] = field(default_factory=list)
+    hist_v: List[float] = field(default_factory=list)
 
     @property
     def confidence(self) -> float:
@@ -787,6 +797,12 @@ class DartDetector:
         self._motion_levels: Dict[str, float] = {}
         self._candidate_counts: Dict[str, int] = {}
         self._luma_levels: Dict[str, float] = {}
+        self._mask_fractions: Dict[str, float] = {}
+        self._hand_streak = 0
+        self._hand_takeout = False
+        self._hand_clear_streak = 0
+        self._ref_pending: Optional[Tuple[float, float]] = None
+        self._ref_pending_count = 0
 
         self.state = "IDLE"  # IDLE | TRACKING | STUCK
         self._stable_streak = 0
@@ -1392,6 +1408,7 @@ class DartDetector:
         self._roi_origin[camera_id] = (x0, y0)
         gray_raw = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
         self._luma_levels[camera_id] = float(np.mean(gray_raw))
+        self._mask_fractions[camera_id] = 0.0
         gray = cv2.GaussianBlur(gray_raw, (5, 5), 0)
 
         # PWM-gedimmte LEDs erzeugen im Rolling-Shutter-Bild wandernde dunkle
@@ -1452,6 +1469,13 @@ class DartDetector:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
 
+        # Hand-Signal: Anteil veraenderter Pixel VOR der Groessenfilterung.
+        # Eine Hand/ein Arm bedeckt einen grossen Teil des Bildes, ein Dart
+        # nur einen Bruchteil eines Prozents.
+        self._mask_fractions[camera_id] = float(np.count_nonzero(opened)) / max(
+            1, opened.size
+        )
+
         # Erst Komponenten bestimmen und nach Größe filtern, DANN dilatieren.
         # Würde man vor dem Filtern dilatieren, zerlegen breite Flackerbänder
         # in kleine Stücke, die fälschlich als Dart durchgehen.
@@ -1479,6 +1503,31 @@ class DartDetector:
         motion_level = float(np.mean(diff)) if diff.size else 0.0
         return cleaned, centers, motion_level
 
+    def _track_is_stable(self, track: Track) -> bool:
+        """Spur steht still (kein langsamer Drift wie bei Hand/Fingern).
+
+        Ein steckender Dart ist pixelstabil: Seine Zentroiden wandern ueber
+        das Bestaetigungsfenster nur um wenige Pixel. Eine Hand, die langsam
+        zum Board kriecht, akkumuliert dagegen deutliche Wanderung.
+        """
+        n = int(self.cfg["stable_frames"])
+        if len(track.hist_u) < n or len(track.hist_v) < n:
+            # Keine Historie (z. B. manuell gesetzte Tracks in Tests):
+            # Jitter-Gate greift nur fuer Spuren aus der echten Pipeline.
+            return True
+        tol = float(self.cfg.get("track_max_jitter_px", 5.0))
+        us = track.hist_u[-n:]
+        vs = track.hist_v[-n:]
+        return (max(us) - min(us) <= tol) and (max(vs) - min(vs) <= tol)
+
+    @staticmethod
+    def _push_track_pos(track: Track, u: float, v: float) -> None:
+        track.hist_u.append(float(u))
+        track.hist_v.append(float(v))
+        if len(track.hist_u) > 16:
+            del track.hist_u[:-16]
+            del track.hist_v[:-16]
+
     def _update_tracks(
         self, camera_id: str, centers: Sequence[Tuple[float, float]]
     ) -> List[Track]:
@@ -1499,10 +1548,13 @@ class DartDetector:
                 track.u, track.v = u, v
                 track.age += 1
                 track.misses = 0
+                self._push_track_pos(track, u, v)
                 matched.add(best_idx)
             else:
                 self._track_seq += 1
-                tracks.append(Track(u=u, v=v, uid=self._track_seq))
+                new_track = Track(u=u, v=v, uid=self._track_seq)
+                self._push_track_pos(new_track, u, v)
+                tracks.append(new_track)
 
         for idx in reversed(range(len(tracks))):
             if idx not in matched:
@@ -1513,7 +1565,9 @@ class DartDetector:
         confirmed = [
             track
             for track in tracks
-            if track.age >= int(self.cfg["stable_frames"]) and track.misses == 0
+            if track.age >= int(self.cfg["stable_frames"])
+            and track.misses == 0
+            and self._track_is_stable(track)
         ]
         self._confirmed[camera_id] = confirmed
         return confirmed
@@ -1691,6 +1745,28 @@ class DartDetector:
         else:
             self._empty_streak += 1
 
+        # Hand am Board erkennen: grosse veraenderte Flaeche in mindestens
+        # zwei Kameras, anhaltend. Dann wie beim normalen Turn-Ende auf
+        # Takeout schalten (keine Wertung mehr), statt die Hand als Dart zu
+        # werten. Wird das Board danach leer, meldet der Takeout-Abschluss
+        # "hand_takeout_empty" - der Server wertet offene Darts als Miss.
+        hand_limit = float(self.cfg.get("hand_mask_fraction", 0.03))
+        hand_present = (
+            sum(1 for f in self._mask_fractions.values() if f > hand_limit) >= 2
+        )
+        if hand_present and not self._awaiting_takeout:
+            self._hand_streak += 1
+            if self._hand_streak >= int(self.cfg.get("hand_at_board_frames", 8)):
+                self._awaiting_takeout = True
+                self._hand_takeout = True
+                self._hand_streak = 0
+                self._hand_clear_streak = 0
+                self._emit(
+                    "hand_at_board", {"occupancy": self._occupancy_throws}
+                )
+        else:
+            self._hand_streak = 0
+
         # TRACKING ohne Kandidaten faellt nach wenigen leeren Frames auf
         # IDLE zurueck. Sonst bleibt die Anzeige dauerhaft auf
         # "erwarte ruhige Lage" stehen, wenn ein kurzer Blob (Hand,
@@ -1719,6 +1795,10 @@ class DartDetector:
             and self._stable_streak >= int(self.cfg["stable_frames"])
             and self._cooldown == 0
             and current_motion <= float(self.cfg["confirm_max_motion"])
+            # Hand/Arm im Bild blockiert die Wertung (kein Phantom-Wurf);
+            # anhaltend loest sie oben den Hand-Takeout aus.
+            and max(self._mask_fractions.values(), default=0.0)
+            <= float(self.cfg.get("hand_mask_fraction", 0.03))
         ):
             best = self._best_cluster(candidates)
             if best is not None and not self._cluster_has_new_pixels(best[1]):
@@ -1742,6 +1822,7 @@ class DartDetector:
                             self.cfg.get("reference_fusion_radius_mm", 38.0)
                         ),
                     )
+            via_ref_only = False
             if ref_best is not None and (
                 best is None
                 or (
@@ -1753,6 +1834,7 @@ class DartDetector:
                     <= 45.0
                 )
             ):
+                via_ref_only = best is None
                 best = ref_best
             elif (
                 best is not None
@@ -1761,6 +1843,28 @@ class DartDetector:
             ):
                 # Kurz warten, bis der Movement-Check mitentscheiden kann.
                 best = None
+            if best is not None and via_ref_only:
+                # Reiner Referenz-Treffer (ohne bestaetigte Spur) muss sich
+                # zweimal hintereinander am selben Punkt zeigen - eine
+                # wandernde Hand/Finger erzeugt sonst Phantom-Endpunkte.
+                fx, fy = float(best[0]["x"]), float(best[0]["y"])
+                if (
+                    self._ref_pending is not None
+                    and math.hypot(fx - self._ref_pending[0], fy - self._ref_pending[1])
+                    <= 12.0
+                ):
+                    self._ref_pending_count += 1
+                else:
+                    self._ref_pending = (fx, fy)
+                    self._ref_pending_count = 1
+                if self._ref_pending_count < 2:
+                    best = None
+                else:
+                    self._ref_pending = None
+                    self._ref_pending_count = 0
+            elif best is not None:
+                self._ref_pending = None
+                self._ref_pending_count = 0
             if best is not None:
                 fused, members = best
                 self.state = "STUCK"
@@ -1785,11 +1889,7 @@ class DartDetector:
                         # Darts wird wieder gewertet.
                         self._awaiting_takeout = True
                     self._mark_used(fused, members, candidates)
-                    self._reference_gray = {
-                        cid: gray.copy()
-                        for cid, gray in self._last_gray.items()
-                        if gray is not None
-                    }
+                    self._update_reference_after_score(fused, members, candidates)
                     fused["awaiting_takeout"] = self._awaiting_takeout
                     self._emit("dart_stuck", fused)
 
@@ -1813,6 +1913,7 @@ class DartDetector:
             # Das loest, wenn eine leicht verschobene Baseline Rest-Blobs
             # am Ring erzeugt und das Board nie voellig "leer" meldet.
             tips_gone = False
+            near_scored = False
             if self._scored_points and self._confirmed:
                 near_scored = False
                 for cid, tracks in self._confirmed.items():
@@ -1851,6 +1952,7 @@ class DartDetector:
             )
             if should_reset:
                 was_stuck = self.state == "STUCK"
+                was_hand_takeout = self._hand_takeout
                 self.state = "IDLE"
                 self._tracks.clear()
                 self._confirmed.clear()
@@ -1873,6 +1975,47 @@ class DartDetector:
                         },
                     )
                 self.reset_state_only()
+                if was_hand_takeout:
+                    # Board ist leer: offene Darts der Aufnahme gelten als
+                    # Miss (Server/Engine entscheidet).
+                    self._emit(
+                        "hand_takeout_empty",
+                        {
+                            "reason": "dart_gone" if dart_gone else ("tips_gone" if tips_gone else "motion"),
+                        },
+                    )
+
+        # Hand-Takeout wieder aufheben, wenn die Hand weg ist, aber Darts
+        # stecken geblieben sind (z. B. nur beruehrt/korrigiert): normal
+        # weiterwerten statt die Aufnahme als Miss zu beenden.
+        if self._hand_takeout and self._awaiting_takeout and self._scored_points:
+            if hand_present:
+                self._hand_clear_streak = 0
+            else:
+                self._hand_clear_streak += 1
+                if self._hand_clear_streak >= int(
+                    self.cfg.get("hand_at_board_frames", 8)
+                ):
+                    still_there = False
+                    for cid, tracks in self._confirmed.items():
+                        calib = self.calibrations.get(cid)
+                        if calib is None:
+                            continue
+                        for track in tracks:
+                            bx, by = calib.pixel_to_board(track.u, track.v)
+                            if any(
+                                math.hypot(bx - sx, by - sy) <= 25.0
+                                for sx, sy in self._scored_points
+                            ):
+                                still_there = True
+                                break
+                        if still_there:
+                            break
+                    if still_there:
+                        self._awaiting_takeout = False
+                        self._hand_takeout = False
+                        self._hand_clear_streak = 0
+                        self._emit("hand_takeout_cancelled", {})
 
     def _reference_tip_points(self) -> List[Tuple[str, int, float, float, float]]:
         """Endpunkte der seit dem letzten Wurf neuen Pixel je Kamera.
@@ -2034,6 +2177,66 @@ class DartDetector:
             if math.hypot(x - fx, y - fy) <= limit:
                 self._used_tracks.setdefault(camera_id, set()).add(uid)
 
+    def _update_reference_after_score(self, fused, members, candidates) -> None:
+        """Referenz auf aktuelles Bild setzen, wartende Darts darin loeschen.
+
+        Steckt schon ein zweiter Dart im Board, wenn der erste gewertet wird
+        (zwei schnelle Wuerfe), steht er sonst in der neuen Referenz und die
+        Neu-Pixel-Pruefung blockiert ihn fuer immer. Ein rivalisierender
+        Multi-Kamera-Cluster (echte Spitze in der Ebene, eng gestreut) wird
+        daher in der Referenzkopie mit Baseline-Pixeln ueberschrieben.
+        Schaft-/Flight-Blobs aelterer Darts streuen wegen Parallaxe und
+        bilden keinen engen Cluster - sie bleiben in der Referenz und
+        loesen nichts aus (Phantom-Schutz bleibt wirksam).
+        """
+        reference = {
+            cid: gray.copy()
+            for cid, gray in self._last_gray.items()
+            if gray is not None
+        }
+        member_keys = {(m[0], m[1]) for m in members}
+        dup_radius = float(self.cfg["scored_dup_radius_mm"])
+        remaining = [
+            c
+            for c in candidates
+            if (c[0], c[1]) not in member_keys
+            and math.hypot(c[2] - fused["x"], c[3] - fused["y"]) > dup_radius
+        ]
+        rival = self._best_cluster(remaining) if remaining else None
+        if rival is not None:
+            _payload, rival_members = rival
+            for cid, uid, _x, _y, _conf in rival_members:
+                ref = reference.get(cid)
+                if ref is None:
+                    continue
+                track = next(
+                    (t for t in self._confirmed.get(cid, []) if t.uid == uid), None
+                )
+                if track is None:
+                    continue
+                ox, oy = self._roi_origin.get(cid, (0, 0))
+                cx, cy = int(round(track.u - ox)), int(round(track.v - oy))
+                radius = 20
+                x0 = max(0, cx - radius)
+                x1 = min(ref.shape[1], cx + radius + 1)
+                y0 = max(0, cy - radius)
+                y1 = min(ref.shape[0], cy + radius + 1)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                base = self._baselines.get(cid)
+                if base is not None and base.shape[:2] != ref.shape[:2]:
+                    h, w = ref.shape[:2]
+                    base = (
+                        base[oy : oy + h, ox : ox + w]
+                        if base.shape[0] >= oy + h and base.shape[1] >= ox + w
+                        else None
+                    )
+                if base is not None and base.shape[:2] == ref.shape[:2]:
+                    ref[y0:y1, x0:x1] = base[y0:y1, x0:x1]
+                else:
+                    ref[y0:y1, x0:x1] = 128
+        self._reference_gray = reference
+
     def begin_takeout_wait(self) -> None:
         """Turn ist beendet: keine Wertung mehr, bis das Board leer ist.
 
@@ -2084,6 +2287,11 @@ class DartDetector:
         self._tips_gone_streak = 0
         self._occupancy_throws = 0
         self._awaiting_takeout = False
+        self._hand_streak = 0
+        self._hand_takeout = False
+        self._hand_clear_streak = 0
+        self._ref_pending = None
+        self._ref_pending_count = 0
 
     def _emit(self, kind: str, payload: Dict[str, Any]) -> None:
         if self.on_event is not None:

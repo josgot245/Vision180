@@ -197,6 +197,13 @@ class AppState:
             detector = getattr(self, "detector", None)
             if detector is not None:
                 detector.reset_after_match_cancel()
+        if event == "hand_takeout_empty":
+            # Spieler hat die Darts per Hand entnommen, bevor die Aufnahme
+            # komplett war: offene Darts als Miss werten, Zug beenden.
+            try:
+                self.engine.record_remaining_misses()
+            except Exception as exc:
+                print(f"[WARN] record_remaining_misses: {exc}")
         if event in (
             "call",
             "darts_removed",

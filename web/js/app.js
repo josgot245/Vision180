@@ -123,6 +123,12 @@ function handleEvent(event, payload) {
       players = payload.players || players;
       renderPlayers(); renderMatchSetup(); renderStatsPlayers();
       break;
+    case 'hand_at_board':
+      log('Hand am Board erkannt – bitte Darts entnehmen (offene Darts zählen als Miss)', 'warn');
+      break;
+    case 'hand_takeout_cancelled':
+      log('Hand weg, Darts stecken noch – Aufnahme geht weiter', 'info');
+      break;
     case 'speak':
       speak(payload);
       break;

@@ -181,6 +181,109 @@ class TestDetectionPipeline(unittest.TestCase):
         self.assertEqual(detector._scored_points, [])
         self.assertEqual(detector._suppressed_points, [(10.0, 20.0)])
 
+    def _synthetic_detector(self, darts, events):
+        cfg = DetectorConfig.from_file(os.path.join(ROOT, "config", "vision.json"))
+        cfg.values.update({
+            "temporal_median_frames": 1,
+            "baseline_warmup": 0,
+            "stable_frames": 3,
+            "confirm_max_motion": 100.0,
+            "removal_threshold": 100.0,
+        })
+        detector = DartDetector(
+            cfg, repository=None, on_dart=darts.append,
+            on_event=lambda kind, payload: events.append(kind),
+        )
+        H = np.asarray([[1.0, 0.0, -640.0], [0.0, -1.0, 463.0], [0.0, 0.0, 1.0]])
+        for camera_id in ("cam_top", "cam_left", "cam_right"):
+            detector.calibrations[camera_id] = CameraCalibration(camera_id, H.copy())
+            detector._baselines[camera_id] = np.full((720, 1280), 128, dtype=np.uint8)
+            detector._baseline_std[camera_id] = np.zeros((720, 1280), dtype=np.float32)
+        return detector
+
+    @staticmethod
+    def _feed_steps(detector, frame, steps):
+        for _ in range(steps):
+            for camera_id in detector.manager.workers:
+                _, centers, motion = detector._motion_and_candidates(camera_id, frame)
+                detector._motion_levels[camera_id] = motion
+                detector._update_tracks(camera_id, centers)
+            detector._state_step()
+
+    @staticmethod
+    def _dart_frame():
+        import cv2
+
+        frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        cv2.rectangle(frame, (630, 340), (650, 380), (20, 20, 20), -1)
+        return frame
+
+    @staticmethod
+    def _hand_frame(extra_dart=False):
+        import cv2
+
+        frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        cv2.rectangle(frame, (200, 100), (900, 300), (200, 200, 200), -1)
+        if extra_dart:
+            cv2.rectangle(frame, (700, 340), (720, 380), (20, 20, 20), -1)
+        return frame
+
+    def test_hand_at_board_triggers_takeout(self):
+        """Hand am Board -> Takeout statt Fehlwurf; leer -> hand_takeout_empty."""
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        self._feed_steps(detector, self._dart_frame(), 12)
+        self.assertEqual(len(darts), 1)
+
+        self._feed_steps(detector, self._hand_frame(), 16)
+        self.assertEqual(len(darts), 1, "Hand darf keinen Wurf erzeugen")
+        self.assertIn("hand_at_board", events)
+        self.assertIn("hand_takeout_empty", events)
+        self.assertLess(events.index("hand_at_board"), events.index("hand_takeout_empty"))
+        self.assertEqual(detector._occupancy_throws, 0)
+
+    def test_hand_mask_blocks_scoring(self):
+        """Solange die Hand (grosse Maskenflaeche) im Bild ist, wird nicht gewertet."""
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        self._feed_steps(detector, self._hand_frame(extra_dart=True), 8)
+        self.assertEqual(len(darts), 0)
+        self.assertTrue(detector._awaiting_takeout)
+
+    def test_hand_withdraws_dart_remains_resumes(self):
+        """Hand weg, Dart steckt noch -> Takeout aufgehoben, kein Miss-Fill."""
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        self._feed_steps(detector, self._dart_frame(), 12)
+        self.assertEqual(len(darts), 1)
+
+        # Hand beruehrt das Board, der gewertete Dart bleibt aber sichtbar
+        # stecken (echter Fall: zweiter Dart bleibt im Board).
+        hand_and_dart = self._hand_frame()
+        cv2.rectangle(hand_and_dart, (630, 340), (650, 380), (20, 20, 20), -1)
+        self._feed_steps(detector, hand_and_dart, 9)
+        self.assertTrue(detector._awaiting_takeout)
+        self._feed_steps(detector, self._dart_frame(), 16)
+        self.assertFalse(detector._awaiting_takeout)
+        self.assertIn("hand_takeout_cancelled", events)
+        self.assertNotIn("hand_takeout_empty", events)
+        self.assertEqual(len(darts), 1)
+
+    def test_slowly_moving_blob_is_not_a_dart(self):
+        """Langsam driftender Blob (Finger) wird vom Jitter-Gate verworfen."""
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        for i in range(14):
+            frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+            x = 560 + 6 * i
+            cv2.rectangle(frame, (x, 340), (x + 20, 380), (20, 20, 20), -1)
+            self._feed_steps(detector, frame, 1)
+        self.assertEqual(len(darts), 0)
+
     def test_dark_dart_becomes_a_throw(self):
         import cv2
 
@@ -650,7 +753,8 @@ class TestDetectionPipeline(unittest.TestCase):
             "cam_right": [Track(uid=12, u=580.0, v=403.0, age=10)],
         }
 
-        detector._state_step()
+        for _ in range(4):  # 2. Referenz-Evaluierung (%3) = Doppel-Bestaetigung
+            detector._state_step()
 
         self.assertEqual(len(darts), 1, f"Fallback-Wurf fehlt: {darts}")
         self.assertEqual(darts[0]["label"], "S20")
@@ -702,7 +806,8 @@ class TestDetectionPipeline(unittest.TestCase):
             "cam_right": [Track(uid=99, u=700.0, v=403.0, age=10)],
         }
 
-        detector._state_step()
+        for _ in range(4):  # 2. Referenz-Evaluierung (%3) = Doppel-Bestaetigung
+            detector._state_step()
 
         self.assertEqual(len(darts), 1, f"Fallback trotz 1 Kamera fehlt: {darts}")
         self.assertEqual(darts[0]["label"], "S20")
@@ -748,7 +853,8 @@ class TestDetectionPipeline(unittest.TestCase):
             "cam_right": [Track(uid=12, u=580.0, v=403.0, age=10)],
         }
 
-        detector._state_step()
+        for _ in range(4):  # 2. Referenz-Evaluierung (%3) = Doppel-Bestaetigung
+            detector._state_step()
 
         self.assertEqual(len(darts), 1, f"erster Dart per Fallback fehlt: {darts}")
         self.assertEqual(darts[0]["label"], "S20")
@@ -924,7 +1030,8 @@ class TestDetectionPipeline(unittest.TestCase):
             "cam_right": [Track(uid=12, u=580.0, v=403.0, age=10)],
         }
 
-        detector._state_step()
+        for _ in range(4):  # 2. Referenz-Evaluierung (%3) = Doppel-Bestaetigung
+            detector._state_step()
 
         self.assertEqual(len(darts), 1, f"Miss wurde nicht gewertet: {darts}")
         self.assertEqual(darts[0]["label"], "MISS")
@@ -1188,6 +1295,22 @@ class TestEngine(unittest.TestCase):
         corrected = self.engine.correct_throw(throws[0]["id"], 25, 2)
         self.assertEqual(corrected["remaining"][1], 501 - (50 + 60 + 60))
         self.assertEqual(corrected["active_player_id"], 2)
+
+    def test_record_remaining_misses(self):
+        """Hand-Takeout: offene Darts der Aufnahme werden Miss, Zug endet."""
+        self.engine.start_match("x01", [1, 2], {"start_score": 501, "out_mode": "double"})
+        # Ohne begonnenen Zug passiert nichts
+        state = self.engine.record_remaining_misses()
+        self.assertEqual(state["active_player_id"], 1)
+        self.assertEqual(state["throws"], [])
+
+        self.engine.add_throw({"segment": 20, "multiplier": 3, "source": "manual"})
+        state = self.engine.record_remaining_misses()
+        throws = [t for t in state["throws"] if t["player_id"] == 1]
+        self.assertEqual([t["label"] for t in throws], ["T20", "MISS", "MISS"])
+        self.assertEqual(state["active_player_id"], 2)
+        self.assertEqual(state["remaining"][1], 441)
+        self.assertEqual(state["dart_no"], 1)
 
     def test_throw_emits_state_for_ui(self):
         """Das Scoreboard hängt am state-Event, nicht am throw-Event."""
