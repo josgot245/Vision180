@@ -59,7 +59,7 @@ robocopy (Join-Path $PyDir 'Lib\tkinter') (Join-Path $Dist 'python\Lib\site-pack
 if ($LASTEXITCODE -gt 7) { throw "robocopy tkinter fehlgeschlagen ($LASTEXITCODE)" }
 robocopy (Join-Path $PyDir 'tcl') (Join-Path $Dist 'python\tcl') /E | Out-Null
 if ($LASTEXITCODE -gt 7) { throw "robocopy tcl fehlgeschlagen ($LASTEXITCODE)" }
-foreach ($dll in @('_tkinter.pyd', 'tcl86t.dll', 'tk86t.dll')) {
+foreach ($dll in @('_tkinter.pyd', 'tcl86t.dll', 'tk86t.dll', 'zlib1.dll')) {
     Copy-Item (Join-Path $PyDir "DLLs\$dll") (Join-Path $Dist "python\$dll") -Force
 }
 $global:LASTEXITCODE = 0
