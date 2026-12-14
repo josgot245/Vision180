@@ -537,6 +537,15 @@ class DartsRepository:
                 match.finished_at = utcnow()
                 session.commit()
 
+    def cancel_match(self, match_id: int) -> None:
+        """Match ohne Sieger abbrechen (bleibt als Historie, Status cancelled)."""
+        with self.Session() as session:
+            match = session.get(Match, match_id)
+            if match is not None:
+                match.status = "cancelled"
+                match.finished_at = utcnow()
+                session.commit()
+
     # -- Würfe ------------------------------------------------------------- #
 
     def log_throw(

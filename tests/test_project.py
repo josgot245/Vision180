@@ -167,6 +167,20 @@ class TestQuickCalibration(unittest.TestCase):
 class TestDetectionPipeline(unittest.TestCase):
     """End-to-End-Test der Erkennung mit synthetischen Frames (keine Kamera)."""
 
+    def test_reset_after_match_cancel(self):
+        """Match-Abbruch: Takeout aufheben, Zähler nullen, steckende Darts sperren."""
+        cfg = DetectorConfig.from_file(os.path.join(ROOT, "config", "vision.json"))
+        detector = DartDetector(cfg, repository=None, on_dart=lambda d: None)
+        detector._scored_points = [(10.0, 20.0)]
+        detector._suppressed_points = []
+        detector._awaiting_takeout = True
+        detector._occupancy_throws = 1
+        detector.reset_after_match_cancel()
+        self.assertFalse(detector._awaiting_takeout)
+        self.assertEqual(detector._occupancy_throws, 0)
+        self.assertEqual(detector._scored_points, [])
+        self.assertEqual(detector._suppressed_points, [(10.0, 20.0)])
+
     def test_dark_dart_becomes_a_throw(self):
         import cv2
 
@@ -1321,6 +1335,48 @@ class TestAPI(unittest.TestCase):
         r = self.client.post("/api/match/resume", json={"match_id": match_id})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["match_id"], match_id)
+
+    def test_cancel_match(self):
+        """Match abbrechen: kein aktives Match, DB-Status cancelled,
+        Würfe bleiben in der Historie, neues Match danach möglich."""
+        r = self.client.post("/api/players", json={"name": "Cancel A"})
+        pid = r.json()["id"]
+        r = self.client.post("/api/match/start", json={
+            "mode": "x01", "players": [pid],
+            "settings": {"start_score": 501, "out_mode": "double"},
+        })
+        match_id = r.json()["match_id"]
+        r = self.client.post("/api/throw/manual", json={"segment": 20, "multiplier": 1})
+        self.assertEqual(r.status_code, 200)
+
+        r = self.client.post("/api/match/cancel")
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.json()["match_id"])
+        self.assertEqual(r.json()["throws"], [])
+
+        state = self.client.get("/api/match/state").json()
+        self.assertIsNone(state["match_id"])
+
+        matches = self.client.get("/api/matches").json()
+        cancelled = [m for m in matches if m["id"] == match_id]
+        self.assertTrue(cancelled)
+        self.assertEqual(cancelled[0]["status"], "cancelled")
+        self.assertIsNone(cancelled[0].get("winner_id"))
+
+        # Würfe bleiben in der Historie erhalten
+        throws = self.client.get(f"/api/throws?match_id={match_id}").json()
+        self.assertEqual(len(throws), 1)
+
+        # Erneutes Abbrechen ohne aktives Match ist harmlos, neues Match geht
+        r = self.client.post("/api/match/cancel")
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.json()["match_id"])
+        r = self.client.post("/api/match/start", json={
+            "mode": "x01", "players": [pid],
+            "settings": {"start_score": 501, "out_mode": "double"},
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertNotEqual(r.json()["match_id"], match_id)
 
 
 class TestWebUI(unittest.TestCase):

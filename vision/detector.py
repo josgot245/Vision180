@@ -2064,6 +2064,18 @@ class DartDetector:
         self._awaiting_takeout = False
         self._occupancy_throws = max(0, self._occupancy_throws - 1)
 
+    def reset_after_match_cancel(self) -> None:
+        """Match wurde abgebrochen: Takeout-Sperre aufheben, Zähler nullen.
+
+        Noch steckende Darts hochwertig sperren (in die Suppression legen),
+        damit sie nicht als neue Würfe des nächsten Matches gewertet werden.
+        Die Baseline bleibt unverändert (Darts könnten noch stecken).
+        """
+        if self._scored_points:
+            self._suppressed_points.extend(self._scored_points)
+            self._scored_points = []
+        self.reset_state_only()
+
     def reset_state_only(self) -> None:
         """Setzt Zähler zurück, ohne ein 'reset'-Event zu duplizieren."""
         self._stable_streak = 0

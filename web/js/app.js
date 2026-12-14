@@ -88,6 +88,13 @@ function handleEvent(event, payload) {
         }
       }
       break;
+    case 'match_cancelled':
+      currentState = payload.state || currentState;
+      exitCorrectionPad();
+      renderState();
+      document.querySelector('[data-tab="dashboard"]')?.click();
+      log('Match wurde abgebrochen', 'warn');
+      break;
     case 'state':
     case 'match_started':
     case 'turn_end_manual':
@@ -299,6 +306,8 @@ function renderState() {
   $('#bot-stats').textContent = state.bot?.darts
     ? `Bot: ${state.bot.average} Average (Ziel ${state.bot.target})`
     : '';
+  const cancelBtn = $('#btn-cancel-match');
+  if (cancelBtn) cancelBtn.disabled = !state?.match_id;
 }
 
 function dartPip(filled) {
@@ -403,6 +412,19 @@ function initLiveControls() {
       log('Letztes Match fortgesetzt', 'ok');
     } catch (err) {
       log(`Match konnte nicht fortgesetzt werden: ${err.message || err}`, 'error');
+    }
+  });
+  $('#btn-cancel-match')?.addEventListener('click', async () => {
+    if (!currentState?.match_id) return;
+    if (!confirm('Aktuelles Match wirklich abbrechen? Die Partie wird ohne Sieger verworfen (Würfe bleiben in der Historie).')) return;
+    try {
+      currentState = await api('/api/match/cancel', { method: 'POST' });
+      exitCorrectionPad();
+      renderState();
+      document.querySelector('[data-tab="dashboard"]')?.click();
+      log('Match abgebrochen', 'warn');
+    } catch (err) {
+      log(`Match konnte nicht abgebrochen werden: ${err.message || err}`, 'error');
     }
   });
   $('#btn-undo').addEventListener('click', async () => {

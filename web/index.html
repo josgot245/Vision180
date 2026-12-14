@@ -87,13 +87,6 @@
           <strong id="turn-total">Aufnahme: 0 Punkte</strong>
           <span id="checkout" class="checkout"></span>
         </div>
-        <div class="button-row wrap">
-          <button id="btn-undo">Wurf rückgängig</button>
-          <button id="btn-next-turn" class="primary">Aufnahme bestätigen</button>
-          <button id="btn-next-leg">Nächstes Leg</button>
-          <button id="btn-bot" class="primary">Bot wirft</button>
-          <button id="btn-detector-reset-live" class="ghost">Detektor-Reset</button>
-        </div>
         <div class="quick-grid">
           <button class="quick-throw" data-value="20:3">T20</button>
           <button class="quick-throw" data-value="19:3">T19</button>
@@ -140,6 +133,15 @@
         <div id="board-container" class="board hidden"></div>
         <div id="correction-info" class="warn-text"></div>
         <button id="btn-clear-correction" class="ghost small hidden">Korrektur abbrechen</button>
+        <div class="live-controls button-row wrap" aria-label="Spiel-Aktionen">
+          <button id="btn-next-turn" class="primary">Aufnahme bestätigen</button>
+          <button id="btn-undo">Wurf rückgängig</button>
+          <button id="btn-next-leg">Nächstes Leg</button>
+          <button id="btn-bot" class="primary">Bot wirft</button>
+          <button id="btn-detector-reset-live" class="ghost">Detektor-Reset</button>
+          <button id="btn-cancel-match" class="danger">Match abbrechen</button>
+        </div>
+        <p class="muted small">Aktionen gelten für das aktuelle Match. „Match abbrechen“ verwirft die laufende Partie ohne Sieger (Würfe bleiben in der Historie).</p>
       </div>
 
       <div class="panel side-panel">

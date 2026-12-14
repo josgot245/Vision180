@@ -193,11 +193,16 @@ class AppState:
             detector = getattr(self, "detector", None)
             if detector is not None:
                 detector.begin_takeout_wait()
+        if event == "match_cancelled":
+            detector = getattr(self, "detector", None)
+            if detector is not None:
+                detector.reset_after_match_cancel()
         if event in (
             "call",
             "darts_removed",
             "turn_end",
             "match_started",
+            "match_cancelled",
             "leg_started",
             "match_end",
             "state",
@@ -768,6 +773,14 @@ def create_app(settings: Optional[Dict[str, Any]] = None, root_dir: Optional[str
         if result is None:
             raise HTTPException(404, "Kein laufendes Match gefunden.")
         return result
+
+    @app.post("/api/match/cancel")
+    def cancel_match() -> Dict[str, Any]:
+        """Aktuelles Match ohne Sieger abbrechen (Engine + Detektor zurücksetzen)."""
+        try:
+            return state.engine.cancel_match()
+        except Exception as exc:
+            raise HTTPException(400, str(exc))
 
     @app.get("/api/matches")
     def matches(limit: int = 50) -> List[Dict[str, Any]]:

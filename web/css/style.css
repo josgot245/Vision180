@@ -114,6 +114,14 @@ button:hover { border-color: var(--accent); transform: translateY(-1px); }
 button.primary { background: linear-gradient(135deg, #007b8a, #00b3c6); border-color: #00cfe6; color: #021418; font-weight: 700; }
 button.ghost { background: transparent; }
 button.danger { border-color: #6b2b2b; color: #ff9a9a; }
+button.danger:hover { border-color: var(--danger); background: rgba(255, 92, 92, .12); }
+button:disabled { opacity: .45; cursor: not-allowed; transform: none; }
+.live-controls {
+  margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line);
+  align-items: center;
+}
+.live-controls #btn-next-turn { flex: 1 1 180px; }
+.live-controls #btn-cancel-match { margin-left: auto; }
 button.small { padding: 5px 9px; font-size: .78rem; }
 
 .quick-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 14px 0; }

@@ -170,6 +170,34 @@ class GameEngine:
         self._rebuild(emit=False, finalize=False)
         return self.state()
 
+    def cancel_match(self) -> Dict[str, Any]:
+        """Aktuelles Match abbrechen: ohne Sieger verwerfen, Engine zurücksetzen.
+
+        Bereits geworfene Darts bleiben in der DB-Historie (Status
+        'cancelled'), das Match wird nach einem Neustart nicht wieder
+        fortgesetzt.
+        """
+        if self.match_id is None:
+            return self.state()
+        cancelled_id = self.match_id
+        self.repo.cancel_match(cancelled_id)
+        self.match_id = None
+        self.leg_id = None
+        self.mode = None
+        self.players = []
+        self.seat = 0
+        self.round_no = 1
+        self.dart_no = 1
+        self.leg_index = 1
+        self.set_index = 1
+        self.legs = {}
+        self.sets = {}
+        self._turn_throw_ids = []
+        self._turn_total = 0
+        state = self.state()
+        self._emit("match_cancelled", {"match_id": cancelled_id, "state": state})
+        return state
+
     # -- Wurfverarbeitung -------------------------------------------------- #
 
     def add_throw(self, value: Any, source: Optional[str] = None) -> Dict[str, Any]:

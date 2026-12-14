@@ -47,6 +47,7 @@ _SPECIAL_KEYS: Dict[str, List[str]] = {
     "game on": ["gameon"],
     "match on": ["matchon"],
     "match shot": ["matchshot"],
+    "match cancel": ["matchcancel"],
     "you require": ["you_require"],
 }
 
@@ -413,6 +414,7 @@ class Caller:
             "darts_removed": "Darts entnehmen",
             "dart_stuck": None,
             "match_end": "Match Shot",
+            "match_cancelled": "Match Cancel",
         }
         leg = 0
         try:
