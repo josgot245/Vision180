@@ -174,6 +174,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Eine bestaetigte Spur darf ueber das Stabilitaetsfenster nur wenig
     # wandern - ein langsam kriechender Finger/Handblob ist kein Dart.
     "track_max_jitter_px": 5.0,
+    # TRACKING-Timeout: haengt die Verfolgung zu lange, zurueck auf IDLE.
+    "tracking_timeout_frames": 300,
+    # Anhaltend hohe Motion bei leerem Board -> Baseline der Kamera neu lernen.
+    "baseline_bad_motion": 6.0,
+    "baseline_bad_motion_frames": 300,
     # Mehrere Darts stecken gleichzeitig im Board. Jeder Dart erzeugt mehrere
     # Blobs (Spitze, Barrel, Schaft, Flight), deshalb muss die Kandidatenliste
     # deutlich mehr als fünf Einträge fassen.
@@ -803,6 +808,8 @@ class DartDetector:
         self._hand_clear_streak = 0
         self._ref_pending: Optional[Tuple[float, float]] = None
         self._ref_pending_count = 0
+        self._tracking_since = 0
+        self._bad_motion_streaks: Dict[str, int] = {}
 
         self.state = "IDLE"  # IDLE | TRACKING | STUCK
         self._stable_streak = 0
@@ -1214,6 +1221,10 @@ class DartDetector:
             "stable_streak": self._stable_streak,
             "empty_streak": self._empty_streak,
             "removal_streak": self._removal_streak,
+            "mask_fractions": {
+                k: round(v, 4) for k, v in self._mask_fractions.items()
+            },
+            "hand_takeout": self._hand_takeout,
         }
 
     def frame_jpeg(self, camera_id: str) -> Optional[bytes]:
@@ -1736,6 +1747,7 @@ class DartDetector:
             self._stable_streak += 1
             if self.state == "IDLE":
                 self.state = "TRACKING"
+                self._tracking_since = self._state_calls
                 self._emit("motion_started", {"points": len(candidates)})
         else:
             self._stable_streak = 0
@@ -1777,7 +1789,46 @@ class DartDetector:
             and self._empty_streak >= int(self.cfg["stable_frames"])
         ):
             self.state = "IDLE"
+            self._tracking_since = 0
             self._emit("detector_idle", {})
+
+        # TRACKING-Timeout: haengt die Verfolgung (z. B. flackernde
+        # Kandidaten werden nie stabil bestaetigt), Spuren verwerfen und
+        # zurueck auf IDLE. Ein steckender Dart bekommt mit frischen Spuren
+        # eine zweite Chance statt fuer immer zu haengen.
+        if (
+            self.state == "TRACKING"
+            and self._tracking_since
+            and self._state_calls - self._tracking_since
+            > int(self.cfg.get("tracking_timeout_frames", 300))
+        ):
+            self.state = "IDLE"
+            self._tracking_since = 0
+            self._tracks.clear()
+            self._confirmed.clear()
+            self._stable_streak = 0
+            self._emit("detector_idle", {"reason": "tracking_timeout"})
+
+        # Baseline-Sanitaet: zeigt eine Kamera anhaltend hohe Motion bei
+        # leerem Board (z. B. Belichtungsdrift nach Kamera-Neustart), die
+        # Baseline dieser Kamera neu lernen, statt fuer immer Rauschen als
+        # Kandidaten zu produzieren. Nur bei leerem Board (keine Darts!).
+        if (
+            self._occupancy_throws == 0
+            and not self._awaiting_takeout
+            and not self._scored_points
+        ):
+            bad_limit = float(self.cfg.get("baseline_bad_motion", 6.0))
+            bad_frames = int(self.cfg.get("baseline_bad_motion_frames", 300))
+            for cid, motion in list(self._motion_levels.items()):
+                if motion > bad_limit:
+                    self._bad_motion_streaks[cid] = (
+                        self._bad_motion_streaks.get(cid, 0) + 1
+                    )
+                    if self._bad_motion_streaks[cid] >= bad_frames:
+                        self._relearn_camera_baseline(cid)
+                else:
+                    self._bad_motion_streaks[cid] = 0
 
         # Ein Dart ist ruhig im Board -> werten. Das gilt auch im Zustand
         # STUCK, denn ein Durchgang besteht aus drei Darts, die stecken
@@ -2279,6 +2330,20 @@ class DartDetector:
             self._scored_points = []
         self.reset_state_only()
 
+    def _relearn_camera_baseline(self, camera_id: str) -> None:
+        """Baseline einer Kamera verwerfen (wird beim _motion_and_candidates
+        neu gelernt). Nur auf leerem Board aufrufen (siehe _state_step)."""
+        self._baselines.pop(camera_id, None)
+        self._baseline_std.pop(camera_id, None)
+        self._reference_gray.pop(camera_id, None)
+        self._baseline_buffer[camera_id] = []
+        self._warmup_counts[camera_id] = 0
+        self._candidate_counts[camera_id] = 0
+        self._tracks.pop(camera_id, None)
+        self._confirmed.pop(camera_id, None)
+        self._bad_motion_streaks[camera_id] = 0
+        self._emit("baseline_relearned", {"camera_id": camera_id})
+
     def reset_state_only(self) -> None:
         """Setzt Zähler zurück, ohne ein 'reset'-Event zu duplizieren."""
         self._stable_streak = 0
@@ -2292,6 +2357,8 @@ class DartDetector:
         self._hand_clear_streak = 0
         self._ref_pending = None
         self._ref_pending_count = 0
+        self._tracking_since = 0
+        self._bad_motion_streaks = {}
 
     def _emit(self, kind: str, payload: Dict[str, Any]) -> None:
         if self.on_event is not None:

@@ -284,6 +284,38 @@ class TestDetectionPipeline(unittest.TestCase):
             self._feed_steps(detector, frame, 1)
         self.assertEqual(len(darts), 0)
 
+    def test_tracking_timeout_returns_to_idle(self):
+        """Haengt TRACKING zu lange (nie stabil), zurueck auf IDLE + Spuren weg."""
+        from vision.detector import Track
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        detector.state = "TRACKING"
+        detector._tracking_since = 1
+        detector._state_calls = 1000
+        detector._confirmed = {
+            "cam_top": [Track(uid=1, u=640.0, v=360.0, age=10)],
+            "cam_left": [],
+            "cam_right": [],
+        }
+        detector._state_step()
+        self.assertEqual(detector.state, "IDLE")
+        self.assertEqual(detector._tracks, {})
+        self.assertIn("detector_idle", events)
+
+    def test_bad_baseline_auto_relearn(self):
+        """Anhaltend hohe Motion auf leerem Board -> Baseline wird neu gelernt."""
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        detector.cfg.values["baseline_bad_motion_frames"] = 5
+        for cid in ("cam_top", "cam_left", "cam_right"):
+            detector._motion_levels[cid] = 10.0 if cid == "cam_right" else 0.4
+        for _ in range(6):
+            detector._state_step()
+        self.assertNotIn("cam_right", detector._baselines)
+        self.assertIn("cam_top", detector._baselines)
+        self.assertIn("baseline_relearned", events)
+
     def test_dark_dart_becomes_a_throw(self):
         import cv2
 
