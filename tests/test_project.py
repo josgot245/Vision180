@@ -199,6 +199,10 @@ class TestDetectionPipeline(unittest.TestCase):
             detector.calibrations[camera_id] = CameraCalibration(camera_id, H.copy())
             detector._baselines[camera_id] = np.full((720, 1280), 128, dtype=np.uint8)
             detector._baseline_std[camera_id] = np.zeros((720, 1280), dtype=np.float32)
+            # Referenz wie nach gelernter Baseline: leeres Board (ROI-Form).
+            detector._reference_gray[camera_id] = np.full(
+                (605, 1075), 128, dtype=np.uint8
+            )
         return detector
 
     @staticmethod
@@ -426,6 +430,26 @@ class TestDetectionPipeline(unittest.TestCase):
         self._feed_steps(detector, self._dart_frame(), 12)
         self.assertEqual(len(darts), 1)
         self.assertEqual(detector._occupancy_throws, 1)
+
+    def test_third_dart_is_counted_with_two_stuck(self):
+        """Dritter Dart zaehlt, obwohl zwei Darts im Board stecken.
+
+        Die Hand-Flaeche wird gegen die Referenz (Board mit den zwei
+        Darts) gemessen - die steckenden Darts selbst duerfen den dritten
+        Wurf nicht per Masken-Gate blockieren.
+        """
+        import cv2
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        frame = np.full((720, 1280, 3), 128, dtype=np.uint8)
+        rects = [(620, 330, 660, 410), (700, 330, 740, 410), (780, 330, 820, 410)]
+        for x1, y1, x2, y2 in rects:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (20, 20, 20), -1)
+            self._feed_steps(detector, frame.copy(), 18)
+        self.assertEqual(len(darts), 3, f"drei Darts erwartet: {darts}")
+        self.assertEqual(detector._occupancy_throws, 3)
+        self.assertTrue(detector._awaiting_takeout)
 
     def test_tracking_timeout_returns_to_idle(self):
         """Haengt TRACKING zu lange (nie stabil), zurueck auf IDLE + Spuren weg."""

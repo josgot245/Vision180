@@ -810,6 +810,7 @@ class DartDetector:
         self._candidate_counts: Dict[str, int] = {}
         self._luma_levels: Dict[str, float] = {}
         self._mask_fractions: Dict[str, float] = {}
+        self._hand_fractions: Dict[str, float] = {}
         self._hand_streak = 0
         self._hand_takeout = False
         self._hand_clear_streak = 0
@@ -1233,6 +1234,9 @@ class DartDetector:
             "removal_streak": self._removal_streak,
             "mask_fractions": {
                 k: round(v, 4) for k, v in self._mask_fractions.items()
+            },
+            "hand_fractions": {
+                k: round(v, 4) for k, v in self._hand_fractions.items()
             },
             "hand_takeout": self._hand_takeout,
         }
@@ -1774,8 +1778,30 @@ class DartDetector:
         # werten. Wird das Board danach leer, meldet der Takeout-Abschluss
         # "hand_takeout_empty" - der Server wertet offene Darts als Miss.
         hand_limit = float(self.cfg.get("hand_mask_fraction", 0.03))
+        # Hand-Flaeche gegen die REFERENZ messen (Board inkl. steckender
+        # Darts), nicht gegen die leere Baseline: Sonst zaehlen die
+        # steckenden Darts selbst als "Hand" und der dritte Dart wird
+        # durch das Masken-Gate fuer immer blockiert.
+        self._hand_fractions = {}
+        hand_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        for cid, ref in list(self._reference_gray.items()):
+            cur = self._last_gray.get(cid)
+            if cur is None or ref.shape != cur.shape:
+                continue
+            d = cv2.absdiff(cur, ref)
+            if d.ndim == 3:
+                d = cv2.cvtColor(d, cv2.COLOR_BGR2GRAY)
+            _, hm = cv2.threshold(
+                d, int(self.cfg["motion_threshold"]), 255, cv2.THRESH_BINARY
+            )
+            opened_h = cv2.morphologyEx(
+                hm, cv2.MORPH_OPEN, hand_kernel, iterations=1
+            )
+            self._hand_fractions[cid] = float(
+                np.count_nonzero(opened_h)
+            ) / max(1, opened_h.size)
         hand_present = (
-            sum(1 for f in self._mask_fractions.values() if f > hand_limit) >= 2
+            sum(1 for f in self._hand_fractions.values() if f > hand_limit) >= 2
         )
         if hand_present and not self._awaiting_takeout:
             self._hand_streak += 1
@@ -1899,7 +1925,7 @@ class DartDetector:
             and current_motion <= float(self.cfg["confirm_max_motion"])
             # Hand/Arm im Bild blockiert die Wertung (kein Phantom-Wurf);
             # anhaltend loest sie oben den Hand-Takeout aus.
-            and max(self._mask_fractions.values(), default=0.0)
+            and max(self._hand_fractions.values(), default=0.0)
             <= float(self.cfg.get("hand_mask_fraction", 0.03))
         ):
             best = self._best_cluster(candidates)
@@ -2108,7 +2134,7 @@ class DartDetector:
                             if math.hypot(bx, by) > DOUBLE_OUTER_R + 45.0:
                                 continue
                             if any(
-                                math.hypot(bx - sx, by - sy) <= 25.0
+                                math.hypot(bx - sx, by - sy) <= 45.0
                                 for sx, sy in self._scored_points
                             ):
                                 near_scored = True
@@ -2192,17 +2218,20 @@ class DartDetector:
                     self.cfg.get("hand_at_board_frames", 8)
                 ):
                     still_there = False
-                    for cid, tracks in self._confirmed.items():
-                        calib = self.calibrations.get(cid)
-                        if calib is None:
-                            continue
-                        for track in tracks:
-                            bx, by = calib.pixel_to_board(track.u, track.v)
-                            if any(
-                                math.hypot(bx - sx, by - sy) <= 25.0
-                                for sx, sy in self._scored_points
-                            ):
-                                still_there = True
+                    for source in (self._tracks, self._confirmed):
+                        for cid, tracks in source.items():
+                            calib = self.calibrations.get(cid)
+                            if calib is None:
+                                continue
+                            for track in tracks:
+                                bx, by = calib.pixel_to_board(track.u, track.v)
+                                if any(
+                                    math.hypot(bx - sx, by - sy) <= 45.0
+                                    for sx, sy in self._scored_points
+                                ):
+                                    still_there = True
+                                    break
+                            if still_there:
                                 break
                         if still_there:
                             break
