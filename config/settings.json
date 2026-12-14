@@ -1,0 +1,32 @@
+{
+  "db_path": "darts_local.db",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8000
+  },
+  "vision": {
+    "enabled": true,
+    "simulate": false,
+    "config_path": "config/vision.json",
+    "frame_fps": 6,
+    "auto_calibrate_on_start": false
+  },
+  "audio": {
+    "enabled": true,
+    "language": "de-DE",
+    "voice_dir": "audio/voice",
+    "voice_pack": "de-DE-onyx-MALE"
+  },
+  "updates": {
+    "check_on_start": true
+  },
+  "game": {
+    "start_score": 501,
+    "in_mode": "straight",
+    "out_mode": "double",
+    "legs": 1,
+    "sets": 1,
+    "bot_target_average": 60,
+    "restore_last_match": true
+  }
+}

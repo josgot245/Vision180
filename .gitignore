@@ -1,0 +1,22 @@
+# Build-Artefakte / Installer
+dist/
+*.log
+vision180.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Laufzeitdaten
+darts_local.db
+darts_local.db-shm
+darts_local.db-wal
+audio_cache/
+
+# IDE/OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

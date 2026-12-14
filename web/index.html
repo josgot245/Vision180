@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vision180 – Lokale Dart-Wertung</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-dot"></span> Vision<span class="brand-accent">180</span> <span class="muted">lokal</span></div>
+  <nav class="tabs">
+    <button class="tab-button active" data-tab="dashboard">Dashboard</button>
+    <button class="tab-button" data-tab="game">Aktuelles Spiel</button>
+    <button class="tab-button" data-tab="calibration">Kalibrierung</button>
+    <button class="tab-button" data-tab="players">Spieler</button>
+    <button class="tab-button" data-tab="stats">Statistik</button>
+  </nav>
+  <div class="top-actions">
+    <span id="camera-status-pill" class="status-pill">KAMERA: …</span>
+    <span id="server-status-pill" class="status-pill ok">● Lokalserver: läuft</span>
+    <button id="toggle-cameras" class="ghost">Kameras</button>
+    <span id="ws-status" class="status-dot" title="WebSocket"></span>
+  </div>
+</header>
+
+<main>
+  <div id="update-banner" class="calib-warning hidden">
+    <span id="update-banner-text"><strong>Update verfügbar</strong></span>
+    <a id="update-banner-link" href="#" target="_blank" rel="noopener" class="primary small" style="text-decoration:none">Details ansehen</a>
+    <button id="btn-dismiss-update" class="ghost small">Später</button>
+  </div>
+  <!-- ================= LIVE ================= -->
+  <section id="tab-dashboard" class="tab-panel">
+    <div class="live-warnings">
+      <div id="calib-warning" class="calib-warning hidden">
+        <span><strong>Keine Kamera-Kalibrierung vorhanden.</strong>
+          Automatische Wurferkennung ist deaktiviert.</span>
+        <button id="btn-goto-calibration" class="primary small">Jetzt kalibrieren</button>
+      </div>
+      <div id="match-warning" class="calib-warning hidden">
+        <span><strong>Kein aktives Match.</strong> Erkannte Darts werden nicht gewertet.</span>
+        <button id="btn-resume-match" class="primary small">Letztes Match fortsetzen</button>
+      </div>
+    </div>
+
+    <section id="match-setup-panel" class="panel match-setup-panel">
+      <div class="panel-head">
+        <div>
+          <h2>Neues Match</h2>
+          <span class="muted">Modus wählen · Spieler markieren · Einstellungen prüfen · Starten</span>
+        </div>
+        <button id="btn-toggle-setup" type="button" class="ghost small">Einklappen</button>
+      </div>
+      <form id="match-form" class="match-form">
+        <div class="setup-step">
+          <div class="step-label"><span class="step-no">1</span> Spielmodus wählen</div>
+          <div id="mode-cards" class="mode-cards"></div>
+          <select id="match-mode" class="hidden" aria-hidden="true"></select>
+          <div id="mode-help" class="mode-help muted"></div>
+        </div>
+        <div class="setup-step">
+          <div class="step-label"><span class="step-no">2</span> Spieler markieren</div>
+          <div id="player-picker" class="player-picker"></div>
+          <select id="match-players" class="hidden" multiple aria-hidden="true"></select>
+        </div>
+        <div class="setup-step">
+          <div class="step-label"><span class="step-no">3</span> Einstellungen</div>
+          <div id="mode-settings" class="settings-grid"></div>
+        </div>
+        <div class="setup-actions">
+          <span id="match-setup-hint" class="muted"></span>
+          <button type="submit" class="primary big">Match starten</button>
+        </div>
+      </form>
+    </section>
+  </section>
+
+  <section id="tab-game" class="tab-panel hidden">
+    <div id="match-title-bar" class="match-title-bar muted">Kein aktives Match</div>
+    <div class="grid-live">
+      <div class="panel score-panel">
+        <div class="panel-head"><h2>Scoreboard</h2><span id="round-info" class="muted"></span></div>
+        <div id="detector-status" class="detector-status muted">Erkennung wird gestartet …</div>
+        <div id="scoreboard" class="scoreboard"></div>
+        <div class="turn-summary">
+          <strong id="turn-total">Aufnahme: 0 Punkte</strong>
+          <span id="checkout" class="checkout"></span>
+        </div>
+        <div class="button-row wrap">
+          <button id="btn-undo">Wurf rückgängig</button>
+          <button id="btn-next-turn" class="primary">Aufnahme bestätigen</button>
+          <button id="btn-next-leg">Nächstes Leg</button>
+          <button id="btn-bot" class="primary">Bot wirft</button>
+          <button id="btn-detector-reset-live" class="ghost">Detektor-Reset</button>
+        </div>
+        <div class="quick-grid">
+          <button class="quick-throw" data-value="20:3">T20</button>
+          <button class="quick-throw" data-value="19:3">T19</button>
+          <button class="quick-throw" data-value="18:3">T18</button>
+          <button class="quick-throw" data-value="20:2">D20</button>
+          <button class="quick-throw" data-value="16:2">D16</button>
+          <button class="quick-throw" data-value="25:2">BULL</button>
+          <button class="quick-throw" data-value="20:1">S20</button>
+          <button class="quick-throw" data-value="0:0">MISS</button>
+        </div>
+        <label class="inline">Bot-Ziel-Average
+          <input id="bot-average" type="number" min="20" max="120" value="60">
+        </label>
+        <span id="bot-stats" class="muted"></span>
+      </div>
+
+      <div class="panel board-panel">
+        <div class="panel-head">
+          <h2>Board</h2>
+          <div class="view-switch">
+            <button id="view-camera" class="ghost small active">Live-Kamera</button>
+            <button id="view-composite" class="ghost small">Board-Ansicht</button>
+            <button id="view-board" class="ghost small">Board / Korrektur</button>
+          </div>
+        </div>
+        <div id="live-camera-view" class="live-camera-view">
+          <div class="cam-select-row">
+            <label for="live-camera-source">Kamera</label>
+            <select id="live-camera-source">
+              <option value="cam_top">cam_top</option>
+              <option value="cam_left">cam_left</option>
+              <option value="cam_right">cam_right</option>
+            </select>
+            <span id="live-camera-state" class="muted"></span>
+          </div>
+          <img id="live-camera-img" data-camera="cam_top" alt="Live-Kamera"
+               src="/api/frame/cam_top.jpg">
+        </div>
+        <div id="composite-view" class="live-camera-view hidden">
+          <img id="composite-img" alt="Board-Ansicht (alle Kameras)"
+               src="/api/frame/composite.jpg">
+          <p class="muted small">Frontalansicht aus allen drei Kameras. Nummern = bereits gewertete Darts.</p>
+        </div>
+        <div id="board-container" class="board hidden"></div>
+        <div id="correction-info" class="warn-text"></div>
+        <button id="btn-clear-correction" class="ghost small hidden">Korrektur abbrechen</button>
+      </div>
+
+      <div class="panel side-panel">
+        <div class="panel-head"><h2>Aktuelles Match</h2></div>
+        <div id="match-info" class="match-info muted">Kein Match aktiv.</div>
+        <div class="panel-head"><h2>Aufnahme</h2></div>
+        <div id="throw-list" class="throw-list"></div>
+        <div id="match-timeline" class="match-timeline"></div>
+        <div id="correction-pad" class="correction-pad hidden">
+          <div id="correction-pad-title" class="muted small"></div>
+          <div class="pad-mult-row" role="group" aria-label="Multiplikator">
+            <button data-mult="1" class="pad-mult active">Single</button>
+            <button data-mult="2" class="pad-mult">Double</button>
+            <button data-mult="3" class="pad-mult">Triple</button>
+          </div>
+          <div class="pad-grid" id="pad-numbers"></div>
+          <div class="button-row wrap">
+            <button id="pad-bull">Bull (50)</button>
+            <button id="pad-25">25</button>
+            <button id="pad-miss">Miss</button>
+            <button id="pad-apply" class="primary">Anwenden</button>
+            <button id="pad-cancel" class="ghost small">Abbrechen</button>
+          </div>
+        </div>
+        <button id="btn-manual-entry" type="button" class="ghost small">Wurf manuell eintragen</button>
+        <div class="panel-head"><h2>Match wechseln</h2></div>
+        <p class="muted small">Oben im Panel „Neues Match“ einen anderen Modus wählen und ein neues Match starten.</p>
+        <button id="btn-focus-setup" type="button" class="ghost small">Zum Match-Setup</button>
+      </div>
+    </div>
+
+    <section id="camera-strip" class="camera-strip hidden">
+      <div class="cam-card"><h3>cam_top</h3><img data-camera="cam_top" alt="cam_top" src="/api/frame/cam_top.jpg"></div>
+      <div class="cam-card"><h3>cam_left</h3><img data-camera="cam_left" alt="cam_left" src="/api/frame/cam_left.jpg"></div>
+      <div class="cam-card"><h3>cam_right</h3><img data-camera="cam_right" alt="cam_right" src="/api/frame/cam_right.jpg"></div>
+    </section>
+  </section>
+
+  <!-- ================= KALIBRIERUNG ================= -->
+  <section id="tab-calibration" class="tab-panel hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Board-Kalibrierung</h2>
+        <div class="button-row">
+          <button id="btn-auto-calibrate" class="primary">Automatisch kalibrieren (alle Kameras)</button>
+          <button id="btn-refine-calibration">Kanten-Verfeinerung (Ringpunkte)</button>
+          <button id="btn-baseline">Hintergrund neu lernen</button>
+          <button id="btn-detector-reset">Detektor zurücksetzen</button>
+          <button id="btn-refresh-debug">Diagnose aktualisieren</button>
+        </div>
+      </div>
+      <div id="detector-debug" class="debug-box muted">Diagnose wird geladen …</div>
+      <div class="calib-guide">
+        <div class="calib-guide-head">Empfohlen: 4-Punkt-Kalibrierung</div>
+        <p>Bei schräg montierten Kameras ist das die einzige exakte Methode. Pro Kamera
+          nacheinander die <strong>Mitte des äußeren Doppelrings</strong> anklicken:</p>
+        <div class="calib-targets">
+          <span><b>20</b> oben</span>
+          <span><b>6</b> rechts</span>
+          <span><b>3</b> unten</span>
+          <span><b>11</b> links</span>
+        </div>
+        <p class="muted">Nach dem 4. Klick wird die Homografie automatisch berechnet und gespeichert.
+          Mit <em>Punkte leeren</em> beginnst du eine Kamera neu.</p>
+      </div>
+      <p class="muted"><em>Schnell (frontal)</em> ist nur für Kameras geeignet, die genau
+        senkrecht auf das Board schauen. Bei den seitlichen Kameras verzerrt die Perspektive
+        das Ergebnis. <em>Automatisch</em> und <em>20-Feld setzen</em> sind nur grobe
+        Korrekturen.</p>
+      <div id="calib-cameras" class="calib-grid"></div>
+      <h3>Entzerrte Board-Ansicht je Kamera</h3>
+      <p class="muted small">Jede Kamera auf die Boardebene verzerrt – die Ringe sollten auf den
+        Drähten des echten Boards liegen (wie bei autodarts unter „Calibration“).</p>
+      <div class="camera-strip" style="border:0;padding:0">
+        <div class="cam-card"><h3>cam_top</h3><img data-board-camera="cam_top" alt="cam_top entzerrt" src="/api/frame/board/cam_top.jpg"></div>
+        <div class="cam-card"><h3>cam_left</h3><img data-board-camera="cam_left" alt="cam_left entzerrt" src="/api/frame/board/cam_left.jpg"></div>
+        <div class="cam-card"><h3>cam_right</h3><img data-board-camera="cam_right" alt="cam_right entzerrt" src="/api/frame/board/cam_right.jpg"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SPIELER ================= -->
+  <section id="tab-players" class="tab-panel hidden">
+    <div class="panel">
+      <div class="panel-head"><h2>Spielerprofile</h2></div>
+      <form id="player-form" class="inline-form">
+        <input id="new-player-name" placeholder="Name" maxlength="80" required>
+        <input id="new-player-color" type="color" value="#4dd2ff">
+        <button type="submit" class="primary">Spieler anlegen</button>
+      </form>
+      <div id="player-list" class="list"></div>
+    </div>
+  </section>
+
+  <!-- ================= STATISTIK ================= -->
+  <section id="tab-stats" class="tab-panel hidden">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>Spielerstatistik</h2>
+        <div class="filters">
+          <select id="stats-player"></select>
+          <select id="stats-mode">
+            <option value="">Alle Modi</option>
+            <option value="x01">X01</option>
+            <option value="cricket">Cricket</option>
+            <option value="tactics">Tactics</option>
+            <option value="count_up">Count-Up</option>
+          </select>
+          <input id="stats-from" type="date">
+          <input id="stats-to" type="date">
+        </div>
+      </div>
+      <div class="stats-grid">
+        <div><h3>Allgemein</h3><div id="stats-general" class="stat-list"></div></div>
+        <div><h3>X01</h3><div id="stats-x01" class="stat-list"></div></div>
+        <div><h3>Cricket</h3><div id="stats-cricket" class="stat-list"></div></div>
+        <div><h3>Weitere</h3><div id="stats-other" class="stat-list"></div></div>
+      </div>
+      <div class="viz-grid">
+        <div><h3>Heatmap</h3><div id="heatmap-container" class="heatmap"></div></div>
+        <div><h3>Average-Verlauf</h3><canvas id="average-chart" width="520" height="360"></canvas></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel log-panel">
+    <div class="panel-head"><h2>Ereignisse</h2></div>
+    <div id="log" class="log"></div>
+  </section>
+</main>
+
+<script src="/static/js/board.js"></script>
+<div id="callout-badge" class="callout-badge" aria-hidden="true"><span id="callout-text"></span></div>
+<script src="/static/js/app.js?v=9"></script>
+<script src="/static/js/stats.js"></script>
+</body>
+</html>
