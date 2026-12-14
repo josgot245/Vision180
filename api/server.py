@@ -19,6 +19,7 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -455,10 +456,18 @@ def create_app(settings: Optional[Dict[str, Any]] = None, root_dir: Optional[str
         Ohne Git oder ohne Remote bleibt die Antwort einfach
         update_available=False - die App laeuft voll offline weiter.
         """
+        git_exe = shutil.which("git") or next(
+            (p for p in (
+                r"C:\Program Files\Git\cmd\git.exe",
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Programs\Git\cmd\git.exe"),
+            ) if p and os.path.exists(p)),
+            "git",
+        )
+
         def git(args, timeout=20):
             try:
                 r = subprocess.run(
-                    ["git", *args],
+                    [git_exe, *args],
                     cwd=state.root_dir,
                     capture_output=True,
                     text=True,
