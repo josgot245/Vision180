@@ -309,6 +309,22 @@ class TestDetectionPipeline(unittest.TestCase):
         self.assertEqual(len(darts), 2, f"zweiter enger Dart fehlt: {darts}")
         self.assertEqual(detector._occupancy_throws, 2)
 
+    def test_track_stability_latch_hysteresis(self):
+        """Einmal ruhige Spur bleibt trotz Federung bestaetigt (Hysterese)."""
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        for _ in range(4):
+            confirmed = detector._update_tracks("cam_top", [(640.0, 360.0)])
+        self.assertEqual(len(confirmed), 1)
+        # Federung +-6 px (innerhalb 1,8x der 7-px-Toleranz): bleibt drin.
+        for dx in (6.0, -6.0, 6.0, -6.0):
+            confirmed = detector._update_tracks("cam_top", [(640.0 + dx, 360.0)])
+        self.assertEqual(len(confirmed), 1)
+        # Echte Drift darueber hinaus: faellt wieder raus.
+        for dx in (20.0, 40.0, 60.0, 80.0):
+            confirmed = detector._update_tracks("cam_top", [(640.0 + dx, 360.0)])
+        self.assertEqual(len(confirmed), 0)
+
     def test_repeat_dart_same_spot_counts_again(self):
         """Zweiter Dart auf derselben Stelle zaehlt nach Zeitabstand erneut.
 

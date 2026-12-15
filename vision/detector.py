@@ -176,7 +176,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "hand_at_board_frames": 8,
     # Eine bestaetigte Spur darf ueber das Stabilitaetsfenster nur wenig
     # wandern - ein langsam kriechender Finger/Handblob ist kein Dart.
-    "track_max_jitter_px": 5.0,
+    "track_max_jitter_px": 7.0,
     # TRACKING-Timeout: haengt die Verfolgung zu lange, zurueck auf IDLE.
     "tracking_timeout_frames": 300,
     # Anhaltend hohe Motion bei leerem Board -> Baseline der Kamera neu lernen.
@@ -729,6 +729,7 @@ class Track:
     uid: int = 0
     hist_u: List[float] = field(default_factory=list)
     hist_v: List[float] = field(default_factory=list)
+    stable_latched: bool = False
 
     @property
     def confidence(self) -> float:
@@ -1206,8 +1207,25 @@ class DartDetector:
             "candidates": dict(self._candidate_counts),
             "tracks": {
                 camera_id: [
-                    {"u": round(track.u, 1), "v": round(track.v, 1),
-                     "age": track.age, "misses": track.misses, "uid": track.uid}
+                    {
+                        "u": round(track.u, 1),
+                        "v": round(track.v, 1),
+                        "age": track.age,
+                        "misses": track.misses,
+                        "uid": track.uid,
+                        "jitter_px": round(
+                            max(
+                                max(track.hist_u[-int(self.cfg["stable_frames"]):])
+                                - min(track.hist_u[-int(self.cfg["stable_frames"]):]),
+                                max(track.hist_v[-int(self.cfg["stable_frames"]):])
+                                - min(track.hist_v[-int(self.cfg["stable_frames"]):]),
+                            )
+                            if len(track.hist_u) >= 2
+                            else 0.0,
+                            1,
+                        ),
+                        "latched": track.stable_latched,
+                    }
                     for track in tracks
                 ]
                 for camera_id, tracks in self._tracks.items()
@@ -1540,10 +1558,21 @@ class DartDetector:
             # Keine Historie (z. B. manuell gesetzte Tracks in Tests):
             # Jitter-Gate greift nur fuer Spuren aus der echten Pipeline.
             return True
-        tol = float(self.cfg.get("track_max_jitter_px", 5.0))
+        tol = float(self.cfg.get("track_max_jitter_px", 7.0))
         us = track.hist_u[-n:]
         vs = track.hist_v[-n:]
-        return (max(us) - min(us) <= tol) and (max(vs) - min(vs) <= tol)
+        range_u = max(us) - min(us)
+        range_v = max(vs) - min(vs)
+        if range_u <= tol and range_v <= tol:
+            track.stable_latched = True
+            return True
+        # Hysterese: War die Spur einmal ruhig, bleibt sie auch bei
+        # kleiner Federung/Flackern bestaetigt (bis zur 1,8-fachen
+        # Toleranz) statt staendig aus der bestaetigten Menge zu fallen.
+        if track.stable_latched and range_u <= tol * 1.8 and range_v <= tol * 1.8:
+            return True
+        track.stable_latched = False
+        return False
 
     @staticmethod
     def _push_track_pos(track: Track, u: float, v: float) -> None:
