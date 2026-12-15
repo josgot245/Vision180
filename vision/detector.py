@@ -196,6 +196,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Wiederholungs-Dart auf Stelle eines gewerteten Darts (Gruppierung):
     # erst nach so vielen Frames seit dem letzten Wurf zaehlen (Wackel-Schutz).
     "repeat_dart_min_frames": 30,
+    # Takeout-Failsafe: Sperre wird nach so vielen Schritten automatisch
+    # aufgehoben (gewertete Punkte bleiben), statt fuer immer zu haengen.
+    "takeout_timeout_frames": 900,
     "reference_fusion_radius_mm": 38.0,
     "baseline_warmup": 15,      # Frames nach dem Öffnen verwerfen
     "baseline_frames": 30,
@@ -819,6 +822,8 @@ class DartDetector:
         self._ref_pending_count = 0
         self._last_score_call = 0
         self._score_track_watermark = 0
+        self._awaiting_since_call = 0
+        self._awaiting_was = False
         self._prev_last_gray: Dict[str, np.ndarray] = {}
         self._tracking_since = 0
         self._bad_motion_streaks: Dict[str, int] = {}
@@ -2134,6 +2139,26 @@ class DartDetector:
         # weiteren Würfe wurden gezählt. Jetzt genügt es, dass der bestätigte
         # Dart-Track verschwindet (oder alternativ starke Bewegung).
         if self.state == "STUCK" or self._awaiting_takeout:
+            # Takeout-Failsafe: Haengt die Sperre zu lange (z. B. weil
+            # Artefakt-Spuren die Naehe-Pruefung dauerhaft fuettern), nach
+            # Ablauf automatisch freigeben. Gewertete Punkte/Used-Spuren
+            # bleiben, gesteckte Darts werden nicht doppelt gezaehlt.
+            if self._awaiting_takeout and not self._awaiting_was:
+                self._awaiting_since_call = self._state_calls
+            self._awaiting_was = self._awaiting_takeout
+            if (
+                self._awaiting_takeout
+                and self._state_calls - self._awaiting_since_call
+                > int(self.cfg.get("takeout_timeout_frames", 900))
+            ):
+                logger.info(
+                    "takeout timeout -> clear awaiting (scored/used bleiben)"
+                )
+                self._awaiting_takeout = False
+                self._awaiting_was = False
+                self._hand_takeout = False
+                self._hand_clear_streak = 0
+                self._emit("takeout_timeout", {})
             motion = max(self._motion_levels.values()) if self._motion_levels else 0.0
             if motion >= float(self.cfg["removal_threshold"]):
                 self._removal_streak += 1

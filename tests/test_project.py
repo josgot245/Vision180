@@ -467,6 +467,35 @@ class TestDetectionPipeline(unittest.TestCase):
         self.assertEqual(detector._occupancy_throws, 3)
         self.assertTrue(detector._awaiting_takeout)
 
+    def test_takeout_timeout_clears_awaiting(self):
+        """Haengt der Takeout zu lange, wird die Sperre aufgehoben (Failsafe).
+
+        Gewertete Punkte bleiben erhalten - gesteckte Darts duerfen danach
+        nicht doppelt zaehlen.
+        """
+        from vision.detector import Track
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        detector.state = "STUCK"
+        detector._awaiting_takeout = True
+        detector._awaiting_was = True
+        detector._awaiting_since_call = 1
+        detector._state_calls = 2000
+        detector._scored_points = [(90.0, -59.0)]
+        detector._occupancy_throws = 1
+        # Spur nahe dem gewerteten Punkt blockiert den normalen Reset.
+        detector._confirmed = {
+            "cam_top": [Track(uid=1, u=730.0, v=522.0, age=10)],
+            "cam_left": [],
+            "cam_right": [],
+        }
+        detector._state_step()
+        self.assertFalse(detector._awaiting_takeout)
+        self.assertEqual(detector._scored_points, [(90.0, -59.0)])
+        self.assertEqual(detector._occupancy_throws, 1)
+        self.assertIn("takeout_timeout", events)
+
     def test_tracking_timeout_returns_to_idle(self):
         """Haengt TRACKING zu lange (nie stabil), zurueck auf IDLE + Spuren weg."""
         from vision.detector import Track
