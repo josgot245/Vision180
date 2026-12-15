@@ -32,7 +32,7 @@ foreach ($folder in $folders) {
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Vision180'
 New-Item -Path $key -Force | Out-Null
 New-ItemProperty -Path $key -Name DisplayName -Value 'Vision180' -Force | Out-Null
-New-ItemProperty -Path $key -Name DisplayVersion -Value '1.0.0' -Force | Out-Null
+New-ItemProperty -Path $key -Name DisplayVersion -Value '1.0.1' -Force | Out-Null
 New-ItemProperty -Path $key -Name Publisher -Value 'Vision180' -Force | Out-Null
 New-ItemProperty -Path $key -Name InstallLocation -Value $dest -Force | Out-Null
 New-ItemProperty -Path $key -Name DisplayIcon -Value (Join-Path $dest 'python\python.exe') -Force | Out-Null

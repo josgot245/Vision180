@@ -41,7 +41,7 @@ from database.stats import player_stats
 from game.engine import GameEngine
 from vision.detector import DetectorConfig, DartDetector
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 logger = logging.getLogger("vision180.server")
 

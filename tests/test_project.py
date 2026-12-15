@@ -496,6 +496,36 @@ class TestDetectionPipeline(unittest.TestCase):
         self.assertEqual(detector._occupancy_throws, 1)
         self.assertIn("takeout_timeout", events)
 
+    def test_takeout_ends_despite_junk_tracks(self):
+        """Fremde Junk-Spuren nahe am Punkt duerfen den Takeout nicht blockieren.
+
+        Nur die Spuren der gewerteten Darts selbst (Used-UIDs) zaehlen.
+        Sind sie weg (Dart draussen), muss der Reset kommen - auch wenn
+        eine ungenutzte Spur zufaellig in der Naehe liegt.
+        """
+        from vision.detector import Track
+
+        darts, events = [], []
+        detector = self._synthetic_detector(darts, events)
+        detector.state = "STUCK"
+        detector._awaiting_takeout = True
+        detector._awaiting_was = True
+        detector._awaiting_since_call = 1
+        detector._state_calls = 5
+        detector._scored_points = [(90.0, -59.0)]
+        detector._occupancy_throws = 3
+        # Used-Spur des gewerteten Darts ist weg (gezogen); nur eine
+        # fremde Junk-Spur liegt noch in der Naehe des Punktes.
+        detector._used_tracks = {"cam_top": {999}}
+        junk = Track(uid=7, u=730.0, v=522.0, age=50)
+        detector._tracks = {"cam_top": [junk]}
+        detector._confirmed = {"cam_top": [junk]}
+        for _ in range(14):
+            detector._state_step()
+        self.assertFalse(detector._awaiting_takeout)
+        self.assertEqual(detector._scored_points, [])
+        self.assertEqual(detector._occupancy_throws, 0)
+
     def test_tracking_timeout_returns_to_idle(self):
         """Haengt TRACKING zu lange (nie stabil), zurueck auf IDLE + Spuren weg."""
         from vision.detector import Track

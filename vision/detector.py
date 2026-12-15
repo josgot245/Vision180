@@ -198,7 +198,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "repeat_dart_min_frames": 30,
     # Takeout-Failsafe: Sperre wird nach so vielen Schritten automatisch
     # aufgehoben (gewertete Punkte bleiben), statt fuer immer zu haengen.
-    "takeout_timeout_frames": 900,
+    "takeout_timeout_frames": 300,
     "reference_fusion_radius_mm": 38.0,
     "baseline_warmup": 15,      # Frames nach dem Öffnen verwerfen
     "baseline_frames": 30,
@@ -2172,18 +2172,29 @@ class DartDetector:
             # Das loest, wenn eine leicht verschobene Baseline Rest-Blobs
             # am Ring erzeugt und das Board nie voellig "leer" meldet.
             tips_gone = False
-            # Naehe zu gewerteten Darts ueber alle lebenden Spuren pruefen,
-            # nicht nur bestaetigte: Eine kurz wackelnde (Jitter-)Spur eines
-            # steckenden Darts darf den Takeout-Reset nicht ausloesen -
-            # sonst vergisst der Detektor gewertete Darts mitten im Zug.
+            # Naehe zu gewerteten Darts: Es zaehlen nur die Spuren der
+            # gewerteten Darts selbst (Used-UIDs aus dem Scoring), nicht
+            # beliebige Spuren - sonst findet sich bei Baseline-Drift immer
+            # eine Junk-Spur nahe einem Punkt und der Takeout haengt fuer
+            # immer. Eine kurz wackelnde Used-Spur eines steckenden Darts
+            # zaehlt dabei weiterhin (Roh-Spuren statt nur bestaetigte),
+            # sonst wuerde der Detektor gewertete Darts mitten im Zug
+            # vergessen. Fallback ohne Used-UIDs (manuelle Tests):
+            # bestaetigte Spuren wie frueher.
             near_scored = False
             if self._scored_points:
-                for source in (self._tracks, self._confirmed):
+                used_now = self._used_tracks
+                has_used = any(used_now.values())
+
+                def _any_near(source, only_used):
                     for cid, tracks in source.items():
                         calib = self.calibrations.get(cid)
                         if calib is None:
                             continue
+                        used_uids = used_now.get(cid, set())
                         for track in tracks:
+                            if only_used and track.uid not in used_uids:
+                                continue
                             bx, by = calib.pixel_to_board(track.u, track.v)
                             if math.hypot(bx, by) > DOUBLE_OUTER_R + 45.0:
                                 continue
@@ -2191,12 +2202,14 @@ class DartDetector:
                                 math.hypot(bx - sx, by - sy) <= 45.0
                                 for sx, sy in self._scored_points
                             ):
-                                near_scored = True
-                                break
-                        if near_scored:
-                            break
-                    if near_scored:
-                        break
+                                return True
+                    return False
+
+                near_scored = (
+                    _any_near(self._tracks, True)
+                    if has_used
+                    else _any_near(self._confirmed, False)
+                )
                 if not near_scored:
                     self._tips_gone_streak += 1
                     tips_gone = self._tips_gone_streak >= int(

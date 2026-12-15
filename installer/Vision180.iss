@@ -3,7 +3,7 @@
 ; Dann:   iscc installer\Vision180.iss   (erzeugt dist\Vision180-Setup.exe)
 
 #define MyAppName "Vision180"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppExeName "Vision180"
 
 [Setup]

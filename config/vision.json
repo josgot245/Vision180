@@ -18,7 +18,7 @@
   "max_candidates": 32,
   "scored_dup_radius_mm": 8.0,
   "repeat_dart_min_frames": 30,
-  "takeout_timeout_frames": 900,
+  "takeout_timeout_frames": 300,
   "reference_fusion_radius_mm": 38.0,
   "stable_frames": 4,
   "removal_frames": 10,
